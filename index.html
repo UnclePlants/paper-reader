@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2b2a33">
+<title>Paper Reader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============ LIBRARY ============ -->
+<section id="library" class="screen">
+  <header class="bar">
+    <h1>Paper Reader</h1>
+    <span class="grow"></span>
+    <button class="btn" id="libSettingsBtn" title="Settings">⚙</button>
+    <label class="btn primary" id="openPdfBtn">Open PDF<input type="file" id="fileInput" accept="application/pdf,.pdf" hidden></label>
+  </header>
+  <div id="fileWarn" hidden style="margin:16px;padding:14px 16px;border-radius:10px;background:#fff3cd;color:#5c4400;line-height:1.5">
+    <b>This page was opened as a file, so the browser blocks the app and PDFs won't open.</b><br>
+    Close this tab and double-click <b>Start Paper Reader.cmd</b> in the Paper Reader folder instead.
+    It opens the app at http://localhost:8770.
+  </div>
+  <script>if (location.protocol === 'file:') document.getElementById('fileWarn').hidden = false;</script>
+  <div id="docList" class="doclist"></div>
+  <p class="hint" id="emptyHint">Open a PDF to start. Your documents, reading positions and highlights stay on this device.</p>
+  <p class="hint" id="voiceLine"></p>
+</section>
+
+<!-- ============ READER ============ -->
+<section id="reader" class="screen hidden">
+  <header class="bar">
+    <button class="btn" id="backBtn" title="Library">←</button>
+    <div class="title-wrap"><div id="docTitle" class="doc-title"></div><div id="docSub" class="doc-sub"></div></div>
+    <div class="seg" role="tablist">
+      <button id="viewTextBtn" class="on">Text</button><button id="viewPageBtn">Page</button>
+    </div>
+    <button class="btn" id="tocBtn" title="Contents &amp; bookmarks">☰</button>
+    <button class="btn" id="hlBtn" title="Highlights &amp; reference">✎</button>
+    <button class="btn" id="setBtn" title="Settings">⚙</button>
+  </header>
+
+  <div id="views">
+    <div id="textView" class="view" tabindex="-1"></div>
+    <div id="pageView" class="view hidden"></div>
+  </div>
+
+  <div id="caption" class="caption hidden"></div>
+  <button id="followBtn" class="follow hidden">⤓ Back to reading position</button>
+  <div id="tapMenu" class="tapmenu hidden"><button id="readHereBtn">▶ Read from here</button><button id="unmarkBtn" class="hidden">✕ Remove highlight</button></div>
+  <div id="selMenu" class="tapmenu hidden"><button id="selMarkBtn">🖍 Highlight</button></div>
+  <div id="markerHint" class="markerhint hidden">Highlighter on: drag over text to highlight it · two fingers to scroll</div>
+
+  <footer class="player">
+    <div class="prow">
+      <button class="pbtn" id="prevParaBtn" title="Previous paragraph">⏮</button>
+      <button class="pbtn" id="prevSentBtn" title="Previous sentence">↺</button>
+      <button class="pbtn play" id="playBtn" title="Play / pause">▶</button>
+      <button class="pbtn" id="nextSentBtn" title="Next sentence">↻</button>
+      <button class="pbtn" id="nextParaBtn" title="Next paragraph">⏭</button>
+      <div class="speed">
+        <button class="pbtn sm" id="slowerBtn" title="Slower">−</button>
+        <span id="speedVal">1.00×</span>
+        <button class="pbtn sm" id="fasterBtn" title="Faster">+</button>
+      </div>
+      <button class="pbtn hl" id="markBtn" title="Highlight the paragraph being read">Highlight ¶</button>
+      <button class="pbtn" id="markerBtn" title="Highlighter: drag over text to highlight it">🖍</button>
+      <button class="pbtn" id="bookmarkBtn" title="Save a bookmark here">🔖</button>
+    </div>
+    <div class="pinfo">
+      <span id="posInfo"></span>
+      <span class="grow"></span>
+      <span id="timeLeft"></span>
+    </div>
+    <div class="progress"><div id="progressFill"></div></div>
+  </footer>
+</section>
+
+<!-- ============ SHEETS ============ -->
+<div id="scrim" class="scrim hidden"></div>
+
+<aside id="tocSheet" class="sheet hidden">
+  <header class="bar"><h2>Contents</h2><span class="grow"></span><button class="btn close">✕</button></header>
+  <div class="sheet-body">
+    <h3>Bookmarks</h3>
+    <div id="bookmarkList" class="list"></div>
+    <h3>Contents</h3>
+    <div id="tocList" class="list"></div>
+  </div>
+</aside>
+
+<aside id="hlSheet" class="sheet hidden">
+  <header class="bar"><h2>Highlights</h2><span class="grow"></span><button class="btn close">✕</button></header>
+  <div class="sheet-body">
+    <div class="refbox">
+      <div class="reflabel">Reference <select id="citeStyle"><option value="apa">APA 7</option><option value="mla">MLA 9</option><option value="chicago">Chicago (notes)</option></select></div>
+      <div id="refText" class="reftext"></div>
+      <div class="row">
+        <button class="btn" id="editRefBtn">Edit reference</button>
+        <button class="btn" id="lookupBtn">Look up online</button>
+      </div>
+      <form id="refForm" class="refform hidden">
+        <label>Type <select name="type"><option value="book">Book</option><option value="chapter">Chapter in edited book</option><option value="article">Journal article</option></select></label>
+        <label>Authors <input name="authors" placeholder="Culler, Jonathan; Smith, Ann"></label>
+        <label>Year <input name="year" inputmode="numeric"></label>
+        <label>Title <input name="title"></label>
+        <label class="art chap">Journal / book title <input name="container"></label>
+        <label class="chap">Editors <input name="editors" placeholder="Last, First; Last, First"></label>
+        <label class="art">Volume <input name="volume"></label>
+        <label class="art">Issue <input name="issue"></label>
+        <label class="art chap">Pages <input name="pages" placeholder="12–34"></label>
+        <label class="book chap">Publisher <input name="publisher"></label>
+        <label class="book chap">Place <input name="place"></label>
+        <label>DOI <input name="doi"></label>
+        <label>ISBN <input name="isbn"></label>
+        <label>Page offset <input name="pageOffset" inputmode="numeric" placeholder="auto"></label>
+        <p class="hint">Page offset: leave “auto” to use the page numbers printed in the PDF. Set a number if quotes show the wrong page (printed page = PDF page + offset).</p>
+        <div class="row"><button class="btn primary" type="submit">Save reference</button><button class="btn" type="button" id="cancelRefBtn">Cancel</button></div>
+      </form>
+      <div id="lookupResults" class="list"></div>
+    </div>
+    <div class="row">
+      <button class="btn primary" id="copyHlBtn">Copy all</button>
+      <button class="btn" id="shareHlBtn">Share</button>
+      <button class="btn" id="downloadHlBtn">Download .md</button>
+    </div>
+    <div id="hlList" class="list"></div>
+  </div>
+</aside>
+
+<aside id="setSheet" class="sheet hidden">
+  <header class="bar"><h2>Settings</h2><span class="grow"></span><button class="btn close">✕</button></header>
+  <div class="sheet-body settings">
+    <h3>Voice</h3>
+    <div id="voicePick" class="voices"></div>
+    <div id="voiceStatus" class="hint"></div>
+    <label>Speed <input type="range" id="rateRange" min="0.5" max="3" step="0.05"><span id="rateLabel"></span></label>
+
+    <h3>Don’t read aloud</h3>
+    <label class="chk"><input type="checkbox" id="skipNotes"> Footnotes</label>
+    <label class="chk"><input type="checkbox" id="skipMarkers"> Note numbers in the text (¹ ² ³)</label>
+    <label class="chk"><input type="checkbox" id="skipCites"> In-text citations — (Smith 2019, 45), [12], (WA 6.411)</label>
+    <label class="chk"><input type="checkbox" id="skipBack"> Notes, bibliography and index sections</label>
+    <label class="chk"><input type="checkbox" id="skipCaptions"> Figure and table captions</label>
+    <p class="hint">Page numbers, running heads, download stamps and margin notes are never read.</p>
+
+    <h3>Display</h3>
+    <label>Text size <input type="range" id="fontRange" min="14" max="32" step="1"><span id="fontLabel"></span></label>
+    <label>Paragraph being read <input type="range" id="activeRange" min="1" max="1.8" step="0.05"><span id="activeLabel"></span></label>
+    <label>Theme <select id="themeSel"><option value="light">Light</option><option value="sepia">Sepia</option><option value="dark">Dark</option></select></label>
+    <label class="chk"><input type="checkbox" id="wakeChk"> Keep the screen on while reading</label>
+
+    <details class="more">
+      <summary>More settings</summary>
+      <h3>References</h3>
+      <label class="chk"><input type="checkbox" id="lookupChk"> Look up the reference online when a DOI or ISBN is found (Crossref, Open Library)</label>
+      <h3>This document</h3>
+      <div class="row"><button class="btn" id="reanalyseBtn">Analyse this document again</button></div>
+      <p class="hint" id="docStats"></p>
+    </details>
+  </div>
+</aside>
+
+<div id="busy" class="busy hidden"><div class="busy-card">
+  <div id="busyTitle" class="busy-title hidden"></div>
+  <ol id="busySteps" class="steps hidden"></ol>
+  <div id="busyText">Working…</div>
+  <div class="progress"><div id="busyFill"></div></div>
+  <p id="busyNote" class="hint hidden"></p>
+  <div id="busyActs" class="row hidden"></div>
+</div></div>
+<div id="toast" class="toast hidden"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

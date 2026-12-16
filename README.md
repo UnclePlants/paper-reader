@@ -1,0 +1,76 @@
+# Paper Reader
+
+Listen to academic PDFs on an Android tablet. A web app (PWA): it runs in Chrome, installs to the home
+screen, and keeps documents, reading positions and highlights on the device. No account, no server, no AI service.
+
+## What it does
+
+- **Prepared before you read.** Opening a document shows one preparation screen: reading the PDF,
+  recognising scanned pages (with time left), loading the voice, preparing the first sentences. The text
+  appears when all of it is done, so play starts at once. Everything is stored: the long steps happen
+  only the first time.
+- **Clean reading text.** Lines → paragraphs in reading order (two-column layouts too), hyphenation
+  joined across lines and pages, paragraphs joined across page breaks.
+- **Never read aloud:** running heads, page numbers, download stamps, rotated margin text.
+- **Optional skips (Settings → Don’t read aloud):** footnotes, note numbers in the text, in-text citations
+  — `(Smith 2019, 45)`, `[12]`, `(WA 6.411.8)`, `(VI.ix.1)` — notes / bibliography / index sections, captions.
+  Skipped text stays visible, greyed out.
+- **Tracker.** Text view: the paragraph being read is enlarged, the sentence tinted, the current word
+  marked, and the view follows. Page view: the original PDF with the sentence and word marked on it, plus
+  the sentence in large type underneath. Tap any word → “Read from here”.
+- **Controls:** play / pause, previous/next sentence and paragraph, speed 0.5–3×, time left in the
+  chapter and in the document (calibrated to the voice’s real speed).
+- **Highlighting**, with *printed* page numbers (detected from the page, or from the PDF’s page labels):
+  - **Highlight ¶** saves the paragraph being read;
+  - **🖍 highlighter**: turn it on and drag over any text, in text or page view (two fingers scroll);
+  - or select text the usual way (long-press) and press **🖍 Highlight**.
+  Tap a highlight to remove it. Highlights panel: reference in APA 7, MLA 9 or Chicago, quote editing,
+  notes, Copy all (rich text + Markdown), Share, Download .md.
+- **Reference:** guessed from the PDF’s metadata and first pages (title, author, publisher, year, DOI, ISBN),
+  then looked up online once if a DOI (Crossref) or ISBN (Open Library) is found. Editable; title search
+  available. A manual page offset fixes page numbers if a PDF lacks them.
+- **Saved position:** automatic (every sentence, on pause, when the app is hidden) plus 🔖 bookmarks.
+- **Scanned PDFs** (no text layer) are recognised with OCR (tesseract.js), two pages at a time. Pictures
+  (covers, photographs, manuscript facsimiles) are left out instead of being read as nonsense.
+
+## Voice
+
+Kokoro-82M, a natural neural voice that runs inside the browser, offline after a one-time 326 MB
+download. Four voices: **Daniel, George, Lewis** (British, male) and **Heart** (American, female);
+Settings → Voice has a ▶ Listen button for each. It runs on the graphics chip (WebGPU), where it was
+3–4× faster than real time on a desktop PC. Without WebGPU it falls back to the processor, which is about
+3× *slower* than real time: there would be pauses between sentences. If the voice cannot be loaded at
+all, the app offers the device’s own voice instead.
+
+## Putting it on the tablet
+
+The app must be served over **https** for installing and offline use. It is plain files with no build
+step, so any free static host works (GitHub Pages, Netlify, Cloudflare Pages).
+
+On the tablet: open the address in Chrome → menu → *Add to Home screen / Install app*. After that,
+PDFs can be opened from the app or sent to it with Android’s *Share* menu.
+
+To use it on a PC: double-click **Start Paper Reader.cmd** (needs Python). It starts a small local server
+and opens http://localhost:8770; keep its window open while reading. Double-clicking `index.html` does
+not work: browsers block the app's scripts on `file://` pages.
+
+## Files
+
+| Path | Role |
+|---|---|
+| `index.html`, `css/app.css` | UI |
+| `js/app.js` | controller: library, preparation, views, tracker, highlights, settings |
+| `js/extract.js` | pdf.js text → positioned lines (and OCR words → lines, dropping picture noise) |
+| `js/layout.js` | layout analysis: headers/footers, footnotes, columns, paragraphs, sections, page labels, citations |
+| `js/speechtext.js` | sentences, skip rules, spoken forms of abbreviations (p. → page, e.g. → for example) |
+| `js/speech.js`, `js/kokoro-worker.js` | voice engines and the player |
+| `js/cite.js` | reference extraction, lookup, APA / MLA / Chicago, export |
+| `js/ocr.js` | text recognition of scanned pages |
+| `js/store.js` | IndexedDB storage |
+| `sw.js`, `manifest.webmanifest` | offline cache, install, Android share target |
+| `serve.py`, `Start Paper Reader.cmd` | local server for use on a PC |
+| `vendor/` | pdf.js 5.7.284 (Apache-2.0), kokoro-js 1.2.1 (Apache-2.0) |
+
+tesseract.js (OCR) and the Kokoro model weights are fetched on first use from jsDelivr / Hugging Face and
+cached. Bump `LAYOUT_VERSION` in `js/app.js` after changing `extract.js` or `ocr.js` so stored pages are
+re-extracted; `layout.js` changes apply on the next open.
