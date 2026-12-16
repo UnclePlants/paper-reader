@@ -104,3 +104,26 @@ export async function hashBlob(blob) {
   for (let i = 0; i < a.length; i += step) { h1 = Math.imul(h1 ^ a[i], 16777619); h2 = Math.imul(h2 ^ a[a.length - 1 - i], 2246822519); }
   return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0') + a.length.toString(16);
 }
+
+// Small values kept apart from the documents (a database of their own, so adding one never upgrades the main one):
+// the folder where highlights are saved.
+let kvp = null;
+function openKV() {
+  if (!kvp) kvp = new Promise((resolve, reject) => {
+    const r = indexedDB.open('paper-reader-kv', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  return kvp;
+}
+export async function kvGet(key) {
+  const d = await openKV();
+  return req(d.transaction('kv').objectStore('kv').get(key));
+}
+export async function kvSet(key, value) {
+  const d = await openKV();
+  const t = d.transaction('kv', 'readwrite');
+  value === undefined ? t.objectStore('kv').delete(key) : t.objectStore('kv').put(value, key);
+  return done(t);
+}

@@ -25,7 +25,16 @@ screen, and keeps documents, reading positions and highlights on the device. No 
   - **🖍 highlighter**: turn it on and drag over any text, in text or page view (two fingers scroll);
   - or select text the usual way (long-press) and press **🖍 Highlight**.
   Tap a highlight to remove it. Highlights panel: reference in APA 7, MLA 9 or Chicago, quote editing,
-  notes, Copy all (rich text + Markdown), Share, Download .md.
+  notes, Copy all (rich text + Markdown), Share.
+- **💾 Save** (top right of the reading screen) writes the highlights as Markdown to a folder chosen the
+  first time (for example a new folder “Paper Reader” inside Download: Android does not let apps use the
+  Download folder itself). Each document has one file, `<title> - highlights.md`, **replaced** at every save.
+  It is also saved **every hour** while a document is open and when you leave it, if anything changed,
+  with a short message under the top bar. This needs Chrome 132 or later (File System Access API); in other
+  browsers 💾 downloads a new copy each time and nothing is saved automatically. If Android asks again for
+  permission after a restart, the 💾 button shows an orange dot until it is tapped.
+- **Dark pages:** the ☾ button (library and reading screen) switches to dark and back; Settings → Theme also
+  has Sepia and “Like the device”. In page view the PDF itself is shown in negative.
 - **Reference:** guessed from the PDF’s metadata and first pages (title, author, publisher, year, DOI, ISBN),
   then looked up online once if a DOI (Crossref) or ISBN (Open Library) is found. Editable; title search
   available. A manual page offset fixes page numbers if a PDF lacks them.

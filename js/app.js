@@ -18,7 +18,7 @@ const DEFAULTS = {
   voiceFamily: 'kokoro', neuralVoice: DEFAULT_VOICE, piperVoice: DEFAULT_PIPER, sysVoice: '', rate: 1,
   voiceChecks: {}, notices: {},
   skipNotes: true, skipMarkers: true, skipCites: true, skipBack: true, skipCaptions: true,
-  fontSize: 19, activeScale: 1.3, theme: 'light', wake: true, citeStyle: 'apa', lookup: true, view: 'text',
+  fontSize: 19, activeScale: 1.3, theme: 'light', lightTheme: 'light', wake: true, autosave: true, citeStyle: 'apa', lookup: true, view: 'text',
   cps: { system: 14, neural: 14 },
 };
 const S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('pr-settings') || '{}') };
@@ -56,13 +56,31 @@ function voicePlan() {
 }
 const saveSettings = () => localStorage.setItem('pr-settings', JSON.stringify(S));
 
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+// 'auto' follows the device (Android's dark theme, which can switch on at night).
+const shownTheme = () => (S.theme === 'auto' ? (darkQuery.matches ? 'dark' : S.lightTheme || 'light') : S.theme);
+const MOON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>';
+const SUN = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg>';
 function applyDisplay() {
-  document.documentElement.dataset.theme = S.theme;
+  const t = shownTheme();
+  document.documentElement.dataset.theme = t;
   document.documentElement.style.setProperty('--font', S.fontSize + 'px');
   document.documentElement.style.setProperty('--active', S.activeScale);
-  document.querySelector('meta[name=theme-color]').content = S.theme === 'dark' ? '#0f0f12' : '#2b2a33';
+  document.querySelector('meta[name=theme-color]').content = t === 'dark' ? '#0f0f12' : '#2b2a33';
+  for (const b of document.querySelectorAll('.themebtn')) {
+    b.innerHTML = t === 'dark' ? SUN : MOON;
+    b.title = t === 'dark' ? 'Light pages' : 'Dark pages';
+  }
 }
 applyDisplay();
+darkQuery.addEventListener?.('change', () => { if (S.theme === 'auto') applyDisplay(); });
+// The moon / sun button: dark, or back to the light theme last used (light or sepia).
+for (const b of document.querySelectorAll('.themebtn')) b.onclick = () => {
+  if (shownTheme() === 'dark') S.theme = S.lightTheme || 'light';
+  else { if (S.theme !== 'auto') S.lightTheme = S.theme; S.theme = 'dark'; }
+  applyDisplay(); saveSettings();
+  if ($('#themeSel')) $('#themeSel').value = S.theme;
+};
 
 // ------------------------------------------------------------------ state
 const app = {
@@ -362,6 +380,7 @@ async function selectVoice(kind, v) {
 
 // ------------------------------------------------------------------ library
 async function showLibrary() {
+  if (S.autosave && app.doc && !$('#reader').classList.contains('hidden')) saveHighlights(true); // before leaving it
   player.pause();
   saveProgress(true);
   setMarker(false);
@@ -432,6 +451,7 @@ async function openDoc(id) {
   holdScreen(true);
   try {
     app.doc = doc;
+    app.lastAutosave = Date.now();
     // 1. text layer and layout of every page (stored, so only the first time)
     prep.step('read');
     prep.progress('Opening…');
@@ -1314,14 +1334,130 @@ $('#shareHlBtn').onclick = async () => {
     else copyRich(out);
   } catch (e) { if (e.name !== 'AbortError') toast('Sharing failed.'); }
 };
-$('#downloadHlBtn').onclick = () => {
-  const out = exportAll();
+// ---- saving the highlights to a file: one file per document in a folder chosen once, replaced at each save,
+// every hour and when you leave the document. Replacing a file needs the File System Access API (Chrome 132 or
+// later on Android); without it 💾 downloads a new copy each time and nothing is saved automatically.
+const canReplace = () => 'showDirectoryPicker' in window; // asked each time: some browsers gain it in an update
+const HOUR = 3600e3;
+const files = { dir: undefined, at: 0, waiting: false, waitSaid: false }; // dir: undefined = not read yet
+const hlFileName = (doc) => ((doc.ref?.title || doc.name.replace(/\.pdf$/i, '') || 'Highlights')
+  .replace(/[^\p{L}\p{N} \-',.()]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Highlights') + ' - highlights.md';
+function sigOf(text) { // a short fingerprint of the file's text, to skip saves that would change nothing
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36) + '.' + text.length;
+}
+async function saveDir() {
+  if (files.dir === undefined) {
+    const v = await store.kvGet('saveDir').catch(() => null);
+    files.dir = v?.dir || null; files.at = v?.at || 0;
+  }
+  return files.dir;
+}
+let noteTimer;
+// A quiet message under the top bar: no button, gone after a few seconds.
+function quietNote(msg) {
+  const n = $('#saveNote');
+  n.textContent = msg; n.classList.remove('hidden', 'fade');
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => { n.classList.add('fade'); noteTimer = setTimeout(() => n.classList.add('hidden'), 600); }, 4000);
+}
+function setWaiting(on) { files.waiting = on; $('#saveBtn').classList.toggle('wait', on); }
+function askSaveDir(then) {
+  toast('Choose a folder for your highlights, for example a new folder “Paper Reader” inside Download. Each document gets one file there, replaced at every save.',
+    'Choose folder', () => pickSaveDir().then((ok) => ok && then?.()), 20000);
+}
+// Must run straight from a tap (the browser shows its folder picker only then).
+async function pickSaveDir() {
+  let dir;
+  try { dir = await window.showDirectoryPicker({ id: 'highlights', mode: 'readwrite', startIn: 'downloads' }); }
+  catch (e) { if (e.name !== 'AbortError') toast('That folder cannot be used: ' + e.message, null, null, 6000); return false; }
+  files.dir = dir; files.at = Date.now();
+  await store.kvSet('saveDir', { dir, at: files.at });
+  setWaiting(false);
+  if (!$('#setSheet').classList.contains('hidden')) renderSaveInfo();
+  return true;
+}
+async function allowed(dir, ask) {
+  const o = { mode: 'readwrite' };
+  if ((await dir.queryPermission(o)) === 'granted') return true;
+  return ask && (await dir.requestPermission(o)) === 'granted';
+}
+function downloadFile(text, name) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([out.md], { type: 'text/markdown' }));
-  a.download = (app.doc.ref.title || 'highlights').slice(0, 60).replace(/[^\w\- ]+/g, '') + ' - highlights.md';
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
+  a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-};
+}
+// Writes the open document's highlights into its file. auto: an hourly save or leaving the document, which
+// asks nothing and is skipped when nothing changed since the last save.
+async function saveHighlights(auto = false) {
+  const doc = app.doc;
+  if (!doc || !app.model) return;
+  const out = exportAll(), name = hlFileName(doc), sig = sigOf(out.md);
+  if (!app.highlights.length && !doc.hlSaved) { if (!auto) quietNote('No highlights in this document yet.'); return; }
+  if (!canReplace()) {
+    if (auto) return;
+    downloadFile(out.md, name);
+    quietNote('Downloaded ' + name);
+    return;
+  }
+  const dir = await saveDir();
+  if (!dir) { if (!auto) askSaveDir(() => saveHighlights()); return; }
+  const prev = doc.hlSaved?.at === files.at ? doc.hlSaved : null; // saved before into this same folder
+  if (auto && prev?.sig === sig) return;
+  if (!(await allowed(dir, !auto).catch(() => false))) {
+    if (!auto) { toast('Saving needs your permission to use the folder.', 'Choose folder', () => pickSaveDir().then((ok) => ok && saveHighlights()), 10000); return; }
+    // Android may ask again after a restart, and only after a tap: the button shows a dot until then.
+    setWaiting(true);
+    if (!files.waitSaid) { files.waitSaid = true; quietNote('Highlights not saved yet: tap 💾 to allow it.'); }
+    return;
+  }
+  try {
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable(); // written beside the old file, which it replaces when closed
+    await w.write(out.md);
+    await w.close();
+    if (prev?.name && prev.name !== name) await dir.removeEntry(prev.name).catch(() => {}); // the title changed
+  } catch (e) {
+    if (e.name === 'NotFoundError') { // the folder was deleted or moved
+      files.dir = null; await store.kvSet('saveDir', undefined).catch(() => {});
+      if (!auto) askSaveDir(() => saveHighlights());
+      else quietNote('Highlights not saved: their folder is gone. Tap 💾 to choose another.');
+      return;
+    }
+    if (auto) quietNote('Highlights not saved: ' + e.message); else toast('Could not save the highlights: ' + e.message, null, null, 6000);
+    return;
+  }
+  setWaiting(false);
+  doc.hlSaved = { sig, name, at: files.at, savedAt: Date.now() };
+  store.put('docs', doc).catch(() => {});
+  const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  quietNote(`${auto ? 'Highlights saved automatically' : 'Highlights saved'} · ${time} · ${dir.name}/${name}`);
+}
+$('#saveBtn').onclick = () => saveHighlights();
+$('#saveHlBtn').onclick = () => saveHighlights();
+// Every hour while a document is open (checked each minute, so a sleeping tablet catches up when it wakes).
+setInterval(() => {
+  if (!S.autosave || !app.doc || $('#reader').classList.contains('hidden')) return;
+  if (Date.now() - app.lastAutosave < HOUR) return;
+  app.lastAutosave = Date.now();
+  saveHighlights(true);
+}, 60e3);
+function renderSaveInfo() {
+  const dir = files.dir;
+  $('#saveInfo').textContent = !canReplace()
+    ? 'This browser cannot replace a file it saved, so 💾 downloads a new copy each time, and nothing is saved automatically. Chrome 132 or later can replace it.'
+    : dir ? `Saved in the folder “${dir.name}”: one file per document, replaced at each save.`
+      : 'No folder chosen yet: 💾 on the reading screen asks for one the first time.';
+  $('#saveDirRow').classList.toggle('hidden', !canReplace());
+  $('#autosaveRow').classList.toggle('hidden', !canReplace());
+  $('#saveDirBtn').textContent = dir ? 'Change folder' : 'Choose folder';
+  $('#autosaveChk').checked = S.autosave;
+}
+$('#saveDirBtn').onclick = () => pickSaveDir();
+$('#autosaveChk').onchange = (e) => { S.autosave = e.target.checked; saveSettings(); };
 $('#citeStyle').onchange = (e) => { S.citeStyle = e.target.value; saveSettings(); renderHighlights(); };
 
 // ---- reference editor
@@ -1617,6 +1753,7 @@ async function playSample(kind, v) {
 }
 
 function renderSettings() {
+  saveDir().then(renderSaveInfo);
   renderVoices();
   refreshPiperStored();
   setVoiceStatus(voice.text, voice.frac);
@@ -1653,7 +1790,11 @@ for (const k of ['skipNotes', 'skipMarkers', 'skipCites', 'skipBack', 'skipCapti
 }
 $('#fontRange').oninput = (e) => { S.fontSize = +e.target.value; $('#fontLabel').textContent = S.fontSize + ' px'; applyDisplay(); saveSettings(); };
 $('#activeRange').oninput = (e) => { S.activeScale = +e.target.value; $('#activeLabel').textContent = Math.round(S.activeScale * 100) + '%'; applyDisplay(); saveSettings(); };
-$('#themeSel').onchange = (e) => { S.theme = e.target.value; applyDisplay(); saveSettings(); };
+$('#themeSel').onchange = (e) => {
+  S.theme = e.target.value;
+  if (S.theme === 'light' || S.theme === 'sepia') S.lightTheme = S.theme;
+  applyDisplay(); saveSettings();
+};
 $('#wakeChk').onchange = (e) => { S.wake = e.target.checked; saveSettings(); setWake(player.playing); };
 $('#lookupChk').onchange = (e) => { S.lookup = e.target.checked; saveSettings(); };
 $('#reanalyseBtn').onclick = async () => {
