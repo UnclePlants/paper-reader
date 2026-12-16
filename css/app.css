@@ -27,6 +27,8 @@ button, select, input { font: inherit; color: inherit; }
 .btn:disabled { opacity: .5; }
 .hint { color: var(--muted); font-size: 14px; line-height: 1.4; margin: 6px 0; }
 #library .hint { padding: 0 20px; }
+#voiceInfo:empty { display: none; }
+#voiceInfo .btn { margin-left: 6px; }
 
 /* ---------- library ---------- */
 .doclist { overflow: auto; padding: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }

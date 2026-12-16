@@ -38,9 +38,20 @@ screen, and keeps documents, reading positions and highlights on the device. No 
 Kokoro-82M, a natural neural voice that runs inside the browser, offline after a one-time 326 MB
 download. Four voices: **Daniel, George, Lewis** (British, male) and **Heart** (American, female);
 Settings → Voice has a ▶ Listen button for each. It runs on the graphics chip (WebGPU), where it was
-3–4× faster than real time on a desktop PC. Without WebGPU it falls back to the processor, which is about
-3× *slower* than real time: there would be pauses between sentences. If the voice cannot be loaded at
-all, the app offers the device’s own voice instead.
+3–4× faster than real time on a desktop PC.
+
+Some graphics chips compute the model wrongly, which sounds like static, whistles and garbled speech.
+So the first time (and after each browser update) the app has the voice say a test sentence and compares
+it with a reference recording (`js/voicecheck.js`). If it does not match, or the browser has no WebGPU,
+the device’s own voice reads instead: the app says so once, and Settings → Voice explains why, lists the
+device’s English voices and has a **Check again** button (useful after an Android or Chrome update).
+The failed 326 MB model is deleted from the device.
+
+Two fallbacks were measured and rejected: half precision (fp16) on the graphics chip gives silence, and
+the processor (WASM, 8-bit) needs 3.5 s per second of speech on a quad-core PC, with or without threads.
+
+The model is stored in the browser’s private file storage (`js/modelstore.js`), because Chrome’s Cache
+Storage refuses a 326 MB file; before that it was downloaded again at every start.
 
 ## Putting it on the tablet
 
@@ -64,6 +75,7 @@ not work: browsers block the app's scripts on `file://` pages.
 | `js/layout.js` | layout analysis: headers/footers, footnotes, columns, paragraphs, sections, page labels, citations |
 | `js/speechtext.js` | sentences, skip rules, spoken forms of abbreviations (p. → page, e.g. → for example) |
 | `js/speech.js`, `js/kokoro-worker.js` | voice engines and the player |
+| `js/voicecheck.js`, `js/modelstore.js` | voice self-check; voice model storage on the device |
 | `js/cite.js` | reference extraction, lookup, APA / MLA / Chicago, export |
 | `js/ocr.js` | text recognition of scanned pages |
 | `js/store.js` | IndexedDB storage |
@@ -72,5 +84,5 @@ not work: browsers block the app's scripts on `file://` pages.
 | `vendor/` | pdf.js 5.7.284 (Apache-2.0), kokoro-js 1.2.1 (Apache-2.0) |
 
 tesseract.js (OCR) and the Kokoro model weights are fetched on first use from jsDelivr / Hugging Face and
-cached. Bump `LAYOUT_VERSION` in `js/app.js` after changing `extract.js` or `ocr.js` so stored pages are
+kept on the device. Bump `LAYOUT_VERSION` in `js/app.js` after changing `extract.js` or `ocr.js` so stored pages are
 re-extracted; `layout.js` changes apply on the next open.

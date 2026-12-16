@@ -6,6 +6,7 @@ import { blockReadable, tokSkipped, splitUnits, unitText, blockChars } from './s
 import { SystemEngine, NeuralEngine, KOKORO_VOICES, DEFAULT_VOICE, Player } from './speech.js';
 import * as cite from './cite.js';
 import { ocrPages } from './ocr.js';
+import { deleteFiles, isModelFile } from './modelstore.js';
 
 const LAYOUT_VERSION = 2; // bump when extract.js or ocr.js change what is stored per page
 const $ = (s) => document.querySelector(s);
@@ -15,6 +16,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString
 // ------------------------------------------------------------------ settings
 const DEFAULTS = {
   neuralVoice: DEFAULT_VOICE, sysVoice: '', rate: 1,
+  voiceChecks: {}, notices: {},
   skipNotes: true, skipMarkers: true, skipCites: true, skipBack: true, skipCaptions: true,
   fontSize: 19, activeScale: 1.3, theme: 'light', wake: true, citeStyle: 'apa', lookup: true, view: 'text',
   cps: { system: 14, neural: 14 },
@@ -22,8 +24,17 @@ const DEFAULTS = {
 const S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('pr-settings') || '{}') };
 S.cps = { ...DEFAULTS.cps, ...(S.cps || {}) };
 if (!S.voiceListV2 || !KOKORO_VOICES.some(([id]) => id === S.neuralVoice)) { S.neuralVoice = DEFAULT_VOICE; S.voiceListV2 = true; }
-// The Kokoro voice runs on the graphics chip (WebGPU) when there is one; the processor is ~3× slower than real time.
-const VOICE_MODE = navigator.gpu ? 'gpu' : 'cpu';
+S.voiceChecks = S.voiceChecks || {}; S.notices = S.notices || {};
+const UA = navigator.userAgent;
+// The natural voices (Kokoro) need the graphics chip (WebGPU), and some graphics chips compute them wrongly
+// (static, whistles); the device's own voice reads instead. A pass is checked again after each browser update
+// (the model is already on the device, so that is quick); a failure stands until "Check again" in Settings,
+// because checking means downloading the model again.
+function voiceMode() {
+  if (!navigator.gpu || S.voiceChecks.nogpu === UA) return 'device';
+  const c = S.voiceChecks.gpu;
+  return c && !c.ok ? 'device' : 'gpu';
+}
 const saveSettings = () => localStorage.setItem('pr-settings', JSON.stringify(S));
 
 function applyDisplay() {
@@ -198,45 +209,114 @@ function nextReadable(bi, dir) {
   return -1;
 }
 
+// Device voice: the saved one if it still exists, else English (British first) on the device itself.
+function pickSysVoice() {
+  const vs = sysEngine.voices();
+  if (!vs.length) return;
+  if (vs.some((v) => v.voiceURI === S.sysVoice)) return;
+  const v = vs.find((x) => /^en[-_]GB/i.test(x.lang) && x.localService) || vs.find((x) => /^en/i.test(x.lang) && x.localService) || vs.find((x) => /^en/i.test(x.lang)) || vs[0];
+  S.sysVoice = v.voiceURI;
+  saveSettings();
+}
 function chooseEngine() {
   if (neuralEngine.ready && !app.useDeviceVoice) player.setEngine(neuralEngine, S.neuralVoice);
-  else {
-    // Emergency fallback only (the natural voice could not be loaded): an English device voice.
-    if (!S.sysVoice) {
-      const vs = sysEngine.voices();
-      const v = vs.find((x) => /^en-GB/i.test(x.lang) && x.localService) || vs.find((x) => /^en/i.test(x.lang) && x.localService) || vs[0];
-      if (v) S.sysVoice = v.voiceURI;
-    }
-    player.setEngine(sysEngine, S.sysVoice);
-  }
+  else { pickSysVoice(); player.setEngine(sysEngine, S.sysVoice); }
   player.rate = S.rate;
   player.cps = S.cps[player.engine.kind];
 }
+sysEngine.onVoicesChanged(() => {
+  pickSysVoice();
+  if (player.engine === sysEngine) player.setVoice(S.sysVoice);
+  if (!$('#setSheet').classList.contains('hidden')) renderVoices();
+});
 
 // ---- the natural voice (Kokoro): loaded once per app start, downloaded once per device
 const voice = { text: '', frac: null, promise: null, onStatus: null };
 function setVoiceStatus(text, frac = null) {
   voice.text = text; voice.frac = frac;
-  $('#voiceLine').textContent = neuralEngine.ready ? '' : 'Voice: ' + text;
-  $('#voiceStatus').textContent = neuralEngine.ready ? (neuralEngine.device === 'webgpu' ? '' : 'Running on the processor: there may be pauses between sentences.') : 'Voice: ' + text;
+  const loading = !neuralEngine.ready && !app.useDeviceVoice;
+  $('#voiceLine').textContent = loading ? 'Voice: ' + text : '';
+  $('#voiceStatus').textContent = loading ? 'Voice: ' + text : '';
   voice.onStatus?.(text, frac);
 }
+function recordCheck(c) { S.voiceChecks.gpu = { ...c, ua: UA, at: Date.now() }; saveSettings(); }
+// A model that failed its check is deleted from the device (326 MB); "Check again" downloads it again.
+const dropModel = () => deleteFiles(isModelFile);
 function ensureVoice() {
+  if (voiceMode() === 'device') {
+    if (neuralEngine.worker) neuralEngine.unload();
+    app.useDeviceVoice = true;
+    voice.promise = null;
+    chooseEngine();
+    setVoiceStatus('');
+    showVoiceNotice();
+    return Promise.resolve();
+  }
+  app.useDeviceVoice = false;
   if (neuralEngine.ready) return Promise.resolve();
   if (voice.promise) return voice.promise;
+  const prev = S.voiceChecks.gpu;
+  const check = !(prev?.ok && prev.ua === UA);
   setVoiceStatus('loading…');
-  voice.promise = neuralEngine.load(VOICE_MODE, (l, t, note) => {
+  const p = voice.promise = neuralEngine.load((l, t, note, cached) => {
     if (note) setVoiceStatus(note);
-    else if (t > 5e6) setVoiceStatus(`${Math.round(l / 1e6)} of ${Math.round(t / 1e6)} MB (downloaded once, then kept on this device)`, l / t);
-  }).then(() => {
+    else if (cached) setVoiceStatus('loading…', l / t);
+    else if (t > 5e6) setVoiceStatus(`downloading, ${Math.round(l / 1e6)} of ${Math.round(t / 1e6)} MB (once only: it is then kept on this device)`, l / t);
+  }, { check }).then((info) => {
+    if (info.check) recordCheck({ ...info.check, gpu: info.gpu });
+    if (info.check && !info.check.ok) {
+      neuralEngine.unload();
+      throw Object.assign(new Error('the voice comes out distorted on this device'), { code: 'distorted' });
+    }
     setVoiceStatus('ready');
     chooseEngine();
   }).catch((err) => {
-    voice.promise = null;
-    setVoiceStatus('could not be loaded (' + err.message + ')');
-    throw err;
+    if (voice.promise === p) voice.promise = null;
+    if (!['distorted', 'gpufail', 'nogpu'].includes(err.code)) { // a download problem: the caller offers to try again
+      setVoiceStatus('could not be loaded (' + err.message + ')');
+      throw err;
+    }
+    // The graphics chip is missing or computes the voice wrongly: the device's own voice reads instead.
+    if (err.code === 'nogpu') { S.voiceChecks.nogpu = UA; saveSettings(); }
+    else {
+      if (err.code === 'gpufail') recordCheck({ ok: false, gpu: err.gpu, error: err.message });
+      dropModel();
+    }
+    return ensureVoice();
   });
-  return voice.promise;
+  return p;
+}
+// Why the device's own voice reads ('' when it is the natural voice).
+function deviceVoiceReason() {
+  if (!app.useDeviceVoice) return '';
+  if (!navigator.gpu || S.voiceChecks.nogpu === UA) return 'nogpu';
+  if (S.voiceChecks.gpu && !S.voiceChecks.gpu.ok) return 'distorted';
+  return 'unavailable';
+}
+const VOICE_REASONS = {
+  nogpu: () => 'This browser gives no access to the graphics chip (WebGPU), which the natural voices need, so the device’s own voice reads instead. Updating Android and Chrome can change that.',
+  distorted: (c) => `The natural voices come out distorted on this device’s graphics chip${c?.gpu ? ' (' + c.gpu + ')' : ''}, so the device’s own voice reads instead.`,
+  unavailable: () => 'The natural voice could not be loaded, so the device’s own voice reads for now.',
+};
+// Says once why the voice changed, when nothing covers the screen.
+function showVoiceNotice() {
+  const r = deviceVoiceReason();
+  if (!r || r === 'unavailable' || S.notices.voice === r) return;
+  if (!$('#busy').classList.contains('hidden') || !$('#setSheet').classList.contains('hidden')) return;
+  S.notices.voice = r; saveSettings();
+  toast(VOICE_REASONS[r](S.voiceChecks.gpu), 'Voice settings', () => { renderSettings(); openSheet('#setSheet'); }, 15000);
+}
+// After an Android or Chrome update: forget the result and check the natural voice again.
+async function recheckVoice() {
+  player.pause();
+  delete S.voiceChecks.gpu; delete S.voiceChecks.nogpu; S.notices.voice = ''; saveSettings();
+  neuralEngine.unload();
+  app.useDeviceVoice = false; voice.promise = null;
+  renderVoices();
+  try { await ensureVoice(); } catch { app.useDeviceVoice = true; chooseEngine(); } // a download problem
+  renderVoices();
+  setVoiceStatus(neuralEngine.ready ? 'ready' : '');
+  if (app.model && player.engine === neuralEngine) prepareAudio({ bi: player.bi, ui: player.ui });
 }
 
 // ------------------------------------------------------------------ library
@@ -357,6 +437,7 @@ async function openDoc(id) {
     player.seek(pos.bi, pos.ui, null);
     scrollToActive(true);
     setupMediaSession();
+    showVoiceNotice();
     if (S.lookup && !doc.refChecked && (doc.ref.doi || doc.ref.isbn) && navigator.onLine) lookupRef(true);
   } catch (err) {
     if (gen !== app.openGen) return;
@@ -1421,13 +1502,38 @@ function setupMediaSession() {
 
 // ------------------------------------------------------------------ settings sheet
 function renderVoices() {
-  $('#voicePick').innerHTML = KOKORO_VOICES.map(([id, name, desc]) =>
-    `<div class="vopt${S.neuralVoice === id ? ' on' : ''}" data-v="${id}" role="radio" aria-checked="${S.neuralVoice === id}">
-      <span class="nm">${esc(name)}</span><span class="ds">${esc(desc)}</span><button class="btn" data-sample="1">▶ Listen</button></div>`).join('');
+  const reason = deviceVoiceReason();
+  if (reason && reason !== 'unavailable' && S.notices.voice !== reason) { S.notices.voice = reason; saveSettings(); } // seen here
+  $('#voiceInfo').innerHTML = reason
+    ? `${esc(VOICE_REASONS[reason](S.voiceChecks.gpu))} <button class="btn" id="voiceRecheck">${reason === 'unavailable' ? 'Try again' : 'Check again'}</button>`
+    : '';
+  const opt = (on, attr, name, desc) => `<div class="vopt${on ? ' on' : ''}" ${attr} role="radio" aria-checked="${on}">
+      <span class="nm">${esc(name)}</span><span class="ds">${esc(desc)}</span><button class="btn" data-sample="1">▶ Listen</button></div>`;
+  if (!app.useDeviceVoice) {
+    $('#voicePick').innerHTML = KOKORO_VOICES.map(([id, name, desc]) => opt(S.neuralVoice === id, `data-v="${id}"`, name, desc)).join('');
+    return;
+  }
+  // The device's own voices: English ones when there are any.
+  const all = sysEngine.voices(), en = all.filter((v) => /^en/i.test(v.lang));
+  app.sysList = en.length ? en : all;
+  $('#voicePick').innerHTML = app.sysList.length
+    ? app.sysList.map((v, i) => opt(S.sysVoice === v.voiceURI, `data-i="${i}"`, v.name, v.lang + (v.localService ? '' : ' · needs internet'))).join('')
+    : '<p class="hint">No voices found on this device. On Android: Settings → Accessibility → Text-to-speech output.</p>';
 }
+$('#voiceInfo').onclick = (e) => { if (e.target.id === 'voiceRecheck') recheckVoice(); };
 $('#voicePick').onclick = (e) => {
   const opt = e.target.closest('.vopt');
   if (!opt) return;
+  if (opt.dataset.i != null) { // a device voice
+    const sv = app.sysList?.[+opt.dataset.i];
+    if (!sv) return;
+    if (e.target.closest('[data-sample]')) playSysSample(sv);
+    if (S.sysVoice !== sv.voiceURI) {
+      S.sysVoice = sv.voiceURI; saveSettings(); renderVoices();
+      if (player.engine === sysEngine) player.setVoice(sv.voiceURI);
+    }
+    return;
+  }
   const v = opt.dataset.v;
   // The sample goes first: voice generation is one queue, and the sample should not wait behind the book.
   if (e.target.closest('[data-sample]')) playSample(v);
@@ -1448,6 +1554,12 @@ function playSample(v) {
   neuralEngine.speak(`Hello, I'm ${name}. I will read your papers aloud, at whatever speed you like.`, {
     voice: v, rate: S.rate, onEnd: () => {}, onError: (m) => toast(m),
     onStart: () => setVoiceStatus(voice.text, voice.frac),
+  });
+}
+function playSysSample(v) {
+  player.pause();
+  sysEngine.speak('Hello. I will read your papers aloud, at whatever speed you like.', {
+    voiceURI: v.voiceURI, rate: S.rate, onEnd: () => {}, onError: (m) => toast('Voice error: ' + m),
   });
 }
 
@@ -1503,6 +1615,9 @@ async function start() {
   setRate(S.rate);
   chooseEngine();
   ensureVoice().catch(() => {}); // load the voice straight away so documents open quickly
+  // The voice files now live in modelstore.js; the library's old cache only held copies it could not use.
+  caches.delete('transformers-cache').catch(() => {});
+  navigator.storage?.persist?.().catch(() => {}); // ask the browser not to evict the 326 MB model
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));
   }

@@ -92,8 +92,9 @@ export class NeuralEngine {
     this.rtf = null;          // generation time / audio time (below 1 = faster than real time)
   }
 
-  load(mode, onProgress) {
-    if (this.ready) return Promise.resolve();
+  // Loads the model on the graphics chip. With check, the worker first verifies its output (see voicecheck.js).
+  load(onProgress, { check = false } = {}) {
+    if (this.ready) return Promise.resolve(this.info);
     if (this.loading) return this.loading;
     this.loading = new Promise((resolve, reject) => {
       this.worker = new Worker(new URL('./kokoro-worker.js', import.meta.url), { type: 'module' });
@@ -101,12 +102,13 @@ export class NeuralEngine {
       this.worker.onmessage = (e) => {
         const m = e.data;
         if (m.type === 'progress') {
-          files.set(m.file, [m.loaded, m.total]);
-          let l = 0, t = 0; for (const [a, b] of files.values()) { l += a; t += b; }
-          onProgress?.(l, t);
+          files.set(m.file, [m.loaded, m.total, m.cached]);
+          let l = 0, t = 0, cached = true;
+          for (const [a, b, c] of files.values()) { l += a; t += b; cached &&= c; }
+          onProgress?.(l, t, null, cached); // cached: read from the device, not downloaded
         } else if (m.type === 'note') onProgress?.(null, null, m.text);
-        else if (m.type === 'ready') { this.ready = true; this.device = m.device; resolve(m); }
-        else if (m.type === 'error') { this.loading = null; this.worker.terminate(); this.worker = null; reject(new Error(m.error)); }
+        else if (m.type === 'ready') { this.ready = true; this.device = m.device; this.info = m; resolve(m); }
+        else if (m.type === 'error') { this.loading = null; this.worker.terminate(); this.worker = null; reject(Object.assign(new Error(m.error), { code: m.code, gpu: m.gpu })); }
         else if (m.type === 'audio' || m.type === 'genError') {
           const p = this.pendingGen.get(m.id);
           this.pendingGen.delete(m.id);
@@ -120,9 +122,24 @@ export class NeuralEngine {
           }
         }
       };
-      this.worker.postMessage({ type: 'load', mode });
+      this.worker.postMessage({ type: 'load', check });
     });
     return this.loading;
+  }
+
+  // Frees the model (when it failed its check, or before checking again).
+  unload() {
+    this.stop();
+    this.worker?.terminate();
+    this.worker = null;
+    this.ready = false;
+    this.loading = null;
+    for (const p of this.pendingGen.values()) p.reject(new Error('voice unloaded'));
+    this.pendingGen.clear();
+    for (const op of this.cache.values()) op.then((v) => URL.revokeObjectURL(v.url)).catch(() => {});
+    this.cache.clear();
+    this.order = [];
+    this.chain = Promise.resolve();
   }
 
   request(text, voice) {
