@@ -187,3 +187,9 @@ details.more summary { cursor: pointer; color: var(--muted); font-size: 15px; pa
   .pbtn { min-width: 46px; min-height: 48px; }
   .caption { bottom: 170px; }
 }
+.voices .vgroup { margin: 12px 0 2px; font-weight: 600; font-size: 14px; }
+.voices .vgroup:first-child { margin-top: 0; }
+.voices .vgroup span { font-weight: 400; color: var(--muted); }
+.voices details.vdev { margin-top: 12px; }
+.voices details.vdev summary { cursor: pointer; font-weight: 600; font-size: 14px; padding: 4px 0; }
+.voices details.vdev > .vopt { margin-top: 8px; }

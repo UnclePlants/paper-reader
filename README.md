@@ -43,9 +43,12 @@ Settings → Voice has a ▶ Listen button for each. It runs on the graphics chi
 Some graphics chips compute the model wrongly, which sounds like static, whistles and garbled speech.
 So the first time (and after each browser update) the app has the voice say a test sentence and compares
 it with a reference recording (`js/voicecheck.js`). If it does not match, or the browser has no WebGPU,
-the device’s own voice reads instead: the app says so once, and Settings → Voice explains why, lists the
-device’s English voices and has a **Check again** button (useful after an Android or Chrome update).
-The failed 326 MB model is deleted from the device.
+a **Piper** voice reads instead (Alan, Northern: British male; Cori: British female; Lessac: American
+female). Piper runs on the processor (`js/piper-worker.js`, about 0.3 s per second of speech on a 2014 PC)
+and downloads about 93 MB the first time (63 MB per extra voice); its ▶ Listen plays a recording from the
+Piper project, so a voice can be heard before it is downloaded. Piper checks itself the same way; if it
+fails, the device’s own voice reads. The app says once why the voice changed, and Settings → Voice has a
+**Check again** button (useful after an Android or Chrome update). A failed Kokoro model is deleted.
 
 Two fallbacks were measured and rejected: half precision (fp16) on the graphics chip gives silence, and
 the processor (WASM, 8-bit) needs 3.5 s per second of speech on a quad-core PC, with or without threads.
@@ -75,13 +78,14 @@ not work: browsers block the app's scripts on `file://` pages.
 | `js/layout.js` | layout analysis: headers/footers, footnotes, columns, paragraphs, sections, page labels, citations |
 | `js/speechtext.js` | sentences, skip rules, spoken forms of abbreviations (p. → page, e.g. → for example) |
 | `js/speech.js`, `js/kokoro-worker.js` | voice engines and the player |
+| `js/piper-worker.js` | Piper voices on the processor |
 | `js/voicecheck.js`, `js/modelstore.js` | voice self-check; voice model storage on the device |
 | `js/cite.js` | reference extraction, lookup, APA / MLA / Chicago, export |
 | `js/ocr.js` | text recognition of scanned pages |
 | `js/store.js` | IndexedDB storage |
 | `sw.js`, `manifest.webmanifest` | offline cache, install, Android share target |
 | `serve.py`, `Start Paper Reader.cmd` | local server for use on a PC |
-| `vendor/` | pdf.js 5.7.284 (Apache-2.0), kokoro-js 1.2.1 (Apache-2.0) |
+| `vendor/` | pdf.js 5.7.284 (Apache-2.0), kokoro-js 1.2.1 (Apache-2.0), onnxruntime-web 1.20.1 and the piper-phonemize loader (MIT; see `vendor/piper/LICENSE`) |
 
 tesseract.js (OCR) and the Kokoro model weights are fetched on first use from jsDelivr / Hugging Face and
 kept on the device. Bump `LAYOUT_VERSION` in `js/app.js` after changing `extract.js` or `ocr.js` so stored pages are

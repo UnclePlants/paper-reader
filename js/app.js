@@ -3,10 +3,10 @@ import { openPdf, renderPage, getOutline, getPageLabels, getInfo } from './pdf.j
 import { extractTextPage } from './extract.js';
 import { analyze, lineText } from './layout.js';
 import { blockReadable, tokSkipped, splitUnits, unitText, blockChars } from './speechtext.js';
-import { SystemEngine, NeuralEngine, KOKORO_VOICES, DEFAULT_VOICE, Player } from './speech.js';
+import { SystemEngine, NeuralEngine, KOKORO_VOICES, DEFAULT_VOICE, PIPER_VOICES, DEFAULT_PIPER, piperSample, Player } from './speech.js';
 import * as cite from './cite.js';
 import { ocrPages } from './ocr.js';
-import { deleteFiles, isModelFile } from './modelstore.js';
+import { deleteFiles, isModelFile, storedNames } from './modelstore.js';
 
 const LAYOUT_VERSION = 2; // bump when extract.js or ocr.js change what is stored per page
 const $ = (s) => document.querySelector(s);
@@ -15,7 +15,7 @@ const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString
 
 // ------------------------------------------------------------------ settings
 const DEFAULTS = {
-  neuralVoice: DEFAULT_VOICE, sysVoice: '', rate: 1,
+  voiceFamily: 'kokoro', neuralVoice: DEFAULT_VOICE, piperVoice: DEFAULT_PIPER, sysVoice: '', rate: 1,
   voiceChecks: {}, notices: {},
   skipNotes: true, skipMarkers: true, skipCites: true, skipBack: true, skipCaptions: true,
   fontSize: 19, activeScale: 1.3, theme: 'light', wake: true, citeStyle: 'apa', lookup: true, view: 'text',
@@ -24,16 +24,35 @@ const DEFAULTS = {
 const S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('pr-settings') || '{}') };
 S.cps = { ...DEFAULTS.cps, ...(S.cps || {}) };
 if (!S.voiceListV2 || !KOKORO_VOICES.some(([id]) => id === S.neuralVoice)) { S.neuralVoice = DEFAULT_VOICE; S.voiceListV2 = true; }
-S.voiceChecks = S.voiceChecks || {}; S.notices = S.notices || {};
+S.voiceChecks = S.voiceChecks || {}; S.voiceChecks.piper = S.voiceChecks.piper || {}; S.notices = S.notices || {};
+if (!PIPER_VOICES.some(([id]) => id === S.piperVoice)) S.piperVoice = DEFAULT_PIPER;
 const UA = navigator.userAgent;
-// The natural voices (Kokoro) need the graphics chip (WebGPU), and some graphics chips compute them wrongly
-// (static, whistles); the device's own voice reads instead. A pass is checked again after each browser update
-// (the model is already on the device, so that is quick); a failure stands until "Check again" in Settings,
-// because checking means downloading the model again.
-function voiceMode() {
-  if (!navigator.gpu || S.voiceChecks.nogpu === UA) return 'device';
+// Three kinds of voice, most natural first:
+//  - Kokoro: needs the graphics chip (WebGPU), and some graphics chips compute it wrongly (static, whistles);
+//  - Piper: runs on the processor, on any device;
+//  - the device's own voice.
+// The kind chosen in Settings reads if it works here, otherwise the next one. Each model checks its own output
+// the first time (voicecheck.js). A pass is checked again after each browser update (the model is already on the
+// device, so that is quick); a failure stands until "Check again", because checking means downloading again.
+function kokoroBlocked() {
+  if (!navigator.gpu || S.voiceChecks.nogpu === UA) return 'nogpu';
   const c = S.voiceChecks.gpu;
-  return c && !c.ok ? 'device' : 'gpu';
+  return c && !c.ok ? 'distorted' : '';
+}
+const piperBlocked = (v) => (S.voiceChecks.piper[v] && !S.voiceChecks.piper[v].ok ? 'piperfail' : '');
+// The voice that reads: {kind, voice, key, why}; why says why it is not the one chosen ('' if it is).
+function voicePlan() {
+  if (app.voiceFallback) return { kind: 'device', key: 'device', why: 'unavailable' };
+  let why = '';
+  if (S.voiceFamily === 'kokoro') {
+    why = kokoroBlocked();
+    if (!why) return { kind: 'kokoro', voice: S.neuralVoice, key: 'kokoro', why };
+  }
+  if (S.voiceFamily !== 'device') {
+    if (!piperBlocked(S.piperVoice)) return { kind: 'piper', voice: S.piperVoice, key: 'piper:' + S.piperVoice, why };
+    why = 'piperfail';
+  }
+  return { kind: 'device', key: 'device', why };
 }
 const saveSettings = () => localStorage.setItem('pr-settings', JSON.stringify(S));
 
@@ -52,7 +71,7 @@ const app = {
   highlights: [], hlKeys: new Set(), hlRanges: new Map(), marker: false,
   activeBi: -1, activeEl: null, activeSpans: null, curUnit: null, curTok: -1,
   blockEls: [], userScrollAt: 0, pageObs: null, rendered: new Map(),
-  openGen: 0, useDeviceVoice: false,
+  openGen: 0, voiceFallback: false, piperStored: new Set(),
 };
 
 // ------------------------------------------------------------------ ui helpers
@@ -155,7 +174,8 @@ function fmtDur(sec) {
 
 // ------------------------------------------------------------------ engines & player
 const sysEngine = new SystemEngine();
-const neuralEngine = new NeuralEngine();
+const kokoro = new NeuralEngine('./kokoro-worker.js');
+const piper = new NeuralEngine('./piper-worker.js');
 
 const adapter = {
   units: unitsFor,
@@ -218,11 +238,19 @@ function pickSysVoice() {
   S.sysVoice = v.voiceURI;
   saveSettings();
 }
+const engineOf = (kind) => (kind === 'kokoro' ? kokoro : kind === 'piper' ? piper : null);
+const loadedVoiceOf = (plan) => (plan.kind === 'piper' ? plan.voice : '');
+// Puts the planned voice on the player once it is loaded; while it loads, the current one carries on.
 function chooseEngine() {
-  if (neuralEngine.ready && !app.useDeviceVoice) player.setEngine(neuralEngine, S.neuralVoice);
-  else { pickSysVoice(); player.setEngine(sysEngine, S.sysVoice); }
+  const plan = voicePlan(), eng = engineOf(plan.kind);
+  if (eng?.ready && eng.loadedVoice === loadedVoiceOf(plan)) player.setEngine(eng, plan.voice);
+  else if (!eng || !player.engine) { pickSysVoice(); player.setEngine(sysEngine, S.sysVoice); }
   player.rate = S.rate;
   player.cps = S.cps[player.engine.kind];
+}
+function voiceReady() {
+  const plan = voicePlan(), eng = engineOf(plan.kind);
+  return !eng || (eng.ready && eng.loadedVoice === loadedVoiceOf(plan));
 }
 sysEngine.onVoicesChanged(() => {
   pickSysVoice();
@@ -230,93 +258,106 @@ sysEngine.onVoicesChanged(() => {
   if (!$('#setSheet').classList.contains('hidden')) renderVoices();
 });
 
-// ---- the natural voice (Kokoro): loaded once per app start, downloaded once per device
-const voice = { text: '', frac: null, promise: null, onStatus: null };
+// ---- the voice models: downloaded once per device, loaded once per app start
+const voice = { text: '', frac: null, onStatus: null };
+const loads = new Map(); // 'kokoro:' / 'piper:<voice>' -> Promise<engine>
 function setVoiceStatus(text, frac = null) {
   voice.text = text; voice.frac = frac;
-  const loading = !neuralEngine.ready && !app.useDeviceVoice;
-  $('#voiceLine').textContent = loading ? 'Voice: ' + text : '';
-  $('#voiceStatus').textContent = loading ? 'Voice: ' + text : '';
+  const shown = loads.size && text ? 'Voice: ' + text : '';
+  $('#voiceLine').textContent = shown;
+  $('#voiceStatus').textContent = shown;
   voice.onStatus?.(text, frac);
 }
-function recordCheck(c) { S.voiceChecks.gpu = { ...c, ua: UA, at: Date.now() }; saveSettings(); }
-// A model that failed its check is deleted from the device (326 MB); "Check again" downloads it again.
+function recordCheck(kind, v, c) {
+  const rec = { ...c, ua: UA, at: Date.now() };
+  if (kind === 'kokoro') S.voiceChecks.gpu = rec; else S.voiceChecks.piper[v] = rec;
+  saveSettings();
+}
+// A Kokoro model that failed its check is deleted from the device (326 MB); "Check again" downloads it again.
 const dropModel = () => deleteFiles(isModelFile);
-function ensureVoice() {
-  if (voiceMode() === 'device') {
-    if (neuralEngine.worker) neuralEngine.unload();
-    app.useDeviceVoice = true;
-    voice.promise = null;
-    chooseEngine();
-    setVoiceStatus('');
-    showVoiceNotice();
-    return Promise.resolve();
-  }
-  app.useDeviceVoice = false;
-  if (neuralEngine.ready) return Promise.resolve();
-  if (voice.promise) return voice.promise;
-  const prev = S.voiceChecks.gpu;
+const coded = (msg, code) => Object.assign(new Error(msg), { code });
+// Errors meaning "this model does not work on this device" (others are download problems).
+const BLOCKING = ['distorted', 'gpufail', 'nogpu', 'piperfail', 'enginefail'];
+
+// Loads a model, with its self-check the first time; rejects with a BLOCKING code when it does not work here.
+function loadEngine(kind, v) {
+  const eng = engineOf(kind), lv = kind === 'piper' ? v : '', key = kind + ':' + lv;
+  if (eng.ready && eng.loadedVoice === lv) return Promise.resolve(eng);
+  if (loads.has(key)) return loads.get(key);
+  const prev = kind === 'kokoro' ? S.voiceChecks.gpu : S.voiceChecks.piper[v];
   const check = !(prev?.ok && prev.ua === UA);
-  setVoiceStatus('loading…');
-  const p = voice.promise = neuralEngine.load((l, t, note, cached) => {
+  const what = kind === 'kokoro' ? 'the voice' : 'the Piper voice';
+  const p = eng.load((l, t, note, cached) => {
     if (note) setVoiceStatus(note);
     else if (cached) setVoiceStatus('loading…', l / t);
-    else if (t > 5e6) setVoiceStatus(`downloading, ${Math.round(l / 1e6)} of ${Math.round(t / 1e6)} MB (once only: it is then kept on this device)`, l / t);
-  }, { check }).then((info) => {
-    if (info.check) recordCheck({ ...info.check, gpu: info.gpu });
+    else if (t > 5e6) setVoiceStatus(`downloading ${what}, ${Math.round(l / 1e6)} of ${Math.round(t / 1e6)} MB (once only: it is then kept on this device)`, l / t);
+  }, { check, voice: lv }).then((info) => {
+    if (info.check) recordCheck(kind, v, { ...info.check, gpu: info.gpu });
     if (info.check && !info.check.ok) {
-      neuralEngine.unload();
-      throw Object.assign(new Error('the voice comes out distorted on this device'), { code: 'distorted' });
+      eng.unload();
+      if (kind === 'kokoro') dropModel();
+      throw coded(`${what} comes out distorted on this device`, kind === 'kokoro' ? 'distorted' : 'piperfail');
     }
-    setVoiceStatus('ready');
-    chooseEngine();
-  }).catch((err) => {
-    if (voice.promise === p) voice.promise = null;
-    if (!['distorted', 'gpufail', 'nogpu'].includes(err.code)) { // a download problem: the caller offers to try again
-      setVoiceStatus('could not be loaded (' + err.message + ')');
-      throw err;
-    }
-    // The graphics chip is missing or computes the voice wrongly: the device's own voice reads instead.
+    if (kind === 'piper') app.piperStored.add(v);
+    return eng;
+  }, (err) => {
     if (err.code === 'nogpu') { S.voiceChecks.nogpu = UA; saveSettings(); }
-    else {
-      if (err.code === 'gpufail') recordCheck({ ok: false, gpu: err.gpu, error: err.message });
-      dropModel();
+    else if (err.code === 'gpufail' || err.code === 'enginefail') {
+      recordCheck(kind, v, { ok: false, gpu: err.gpu, error: err.message });
+      if (kind === 'kokoro') dropModel();
     }
-    return ensureVoice();
-  });
+    throw err;
+  }).finally(() => { loads.delete(key); if (!loads.size) setVoiceStatus(''); });
+  loads.set(key, p);
+  setVoiceStatus('loading…');
   return p;
 }
-// Why the device's own voice reads ('' when it is the natural voice).
-function deviceVoiceReason() {
-  if (!app.useDeviceVoice) return '';
-  if (!navigator.gpu || S.voiceChecks.nogpu === UA) return 'nogpu';
-  if (S.voiceChecks.gpu && !S.voiceChecks.gpu.ok) return 'distorted';
-  return 'unavailable';
+// Loads the voice that should read (see voicePlan), falling back to the next kind when one does not work here.
+function ensureVoice() {
+  const plan = voicePlan();
+  if (plan.kind === 'device') { chooseEngine(); showVoiceNotice(); return Promise.resolve(); }
+  return loadEngine(plan.kind, plan.voice).then(() => {
+    if (voicePlan().key === plan.key) { chooseEngine(); showVoiceNotice(); } // unless the choice changed meanwhile
+  }, (err) => {
+    if (BLOCKING.includes(err.code) || err.message === 'voice unloaded') return ensureVoice();
+    setVoiceStatus('could not be loaded (' + err.message + ')');
+    throw err; // a download problem: the caller offers to try again
+  });
 }
+const gpuName = () => (S.voiceChecks.gpu?.gpu ? ` (${S.voiceChecks.gpu.gpu})` : '');
 const VOICE_REASONS = {
-  nogpu: () => 'This browser gives no access to the graphics chip (WebGPU), which the natural voices need, so the device’s own voice reads instead. Updating Android and Chrome can change that.',
-  distorted: (c) => `The natural voices come out distorted on this device’s graphics chip${c?.gpu ? ' (' + c.gpu + ')' : ''}, so the device’s own voice reads instead.`,
-  unavailable: () => 'The natural voice could not be loaded, so the device’s own voice reads for now.',
+  nogpu: () => 'This browser gives no access to the graphics chip (WebGPU), which the Kokoro voices need, so a Piper voice reads instead. Updating Android and Chrome can change that.',
+  distorted: () => `The Kokoro voices come out distorted on this device’s graphics chip${gpuName()}, so a Piper voice reads instead.`,
+  piperfail: () => 'The Piper voice does not sound right on this device, so the device’s own voice reads instead.',
+  unavailable: () => 'The voice could not be loaded, so the device’s own voice reads for now.',
 };
-// Says once why the voice changed, when nothing covers the screen.
+// Says once why the voice is not the one chosen, when nothing covers the screen.
 function showVoiceNotice() {
-  const r = deviceVoiceReason();
-  if (!r || r === 'unavailable' || S.notices.voice === r) return;
+  const plan = voicePlan(), r = plan.why, key = r + ':' + plan.kind;
+  if (!r || r === 'unavailable' || S.notices.voice === key) return;
   if (!$('#busy').classList.contains('hidden') || !$('#setSheet').classList.contains('hidden')) return;
-  S.notices.voice = r; saveSettings();
-  toast(VOICE_REASONS[r](S.voiceChecks.gpu), 'Voice settings', () => { renderSettings(); openSheet('#setSheet'); }, 15000);
+  S.notices.voice = key; saveSettings();
+  toast(VOICE_REASONS[r](), 'Voice settings', () => { renderSettings(); openSheet('#setSheet'); }, 15000);
 }
-// After an Android or Chrome update: forget the result and check the natural voice again.
+// After an Android or Chrome update: forget the results and check the voices again.
 async function recheckVoice() {
   player.pause();
-  delete S.voiceChecks.gpu; delete S.voiceChecks.nogpu; S.notices.voice = ''; saveSettings();
-  neuralEngine.unload();
-  app.useDeviceVoice = false; voice.promise = null;
+  delete S.voiceChecks.gpu; delete S.voiceChecks.nogpu; S.voiceChecks.piper = {}; S.notices.voice = ''; saveSettings();
+  kokoro.unload(); piper.unload();
+  app.voiceFallback = false;
   renderVoices();
-  try { await ensureVoice(); } catch { app.useDeviceVoice = true; chooseEngine(); } // a download problem
+  try { await ensureVoice(); } catch { app.voiceFallback = true; chooseEngine(); } // a download problem
   renderVoices();
-  setVoiceStatus(neuralEngine.ready ? 'ready' : '');
-  if (app.model && player.engine === neuralEngine) prepareAudio({ bi: player.bi, ui: player.ui });
+  if (app.model) prepareAudio({ bi: player.bi, ui: player.ui });
+}
+// Chooses a voice in Settings: its model is downloaded or loaded if needed.
+async function selectVoice(kind, v) {
+  if (kind === 'kokoro') S.neuralVoice = v; else if (kind === 'piper') S.piperVoice = v; else S.sysVoice = v;
+  S.voiceFamily = kind; app.voiceFallback = false; saveSettings();
+  renderVoices();
+  try { await ensureVoice(); } catch (err) { toast('The voice could not be loaded: ' + err.message, null, null, 6000); }
+  renderVoices();
+  if (app.model && !player.playing) prepareAudio({ bi: player.bi, ui: player.ui }); // ready when play is pressed
 }
 
 // ------------------------------------------------------------------ library
@@ -418,11 +459,11 @@ async function openDoc(id) {
     rebuild();
     // 3. the voice
     prep.step('voice');
-    if (!app.useDeviceVoice) await waitVoice(prep, check);
+    await waitVoice(prep, check);
     chooseEngine();
     // 4. audio for the first sentences, so that play starts at once
     const pos = startPosition();
-    if (player.engine === neuralEngine) {
+    if (player.engine.kind === 'neural') {
       prep.step('first');
       prep.progress('Preparing the voice where you left off…');
       await Promise.race([prepareAudio(pos), prep.cancelP]);
@@ -451,7 +492,7 @@ async function openDoc(id) {
 }
 
 async function waitVoice(prep, check) {
-  if (neuralEngine.ready) return;
+  if (voiceReady()) return;
   voice.onStatus = (text, frac) => prep.progress(text.charAt(0).toUpperCase() + text.slice(1), frac);
   voice.onStatus(voice.text, voice.frac);
   try {
@@ -460,12 +501,12 @@ async function waitVoice(prep, check) {
     if (err === CANCEL) throw err;
     voice.onStatus = null;
     const choice = await Promise.race([
-      prep.ask(`The natural voice could not be loaded (${err.message}). It needs an internet connection the first time.`, ['Try again', 'Use the device voice for now']),
+      prep.ask(`The voice could not be loaded (${err.message}). It needs an internet connection the first time.`, ['Try again', 'Use the device voice for now']),
       prep.cancelP,
     ]);
     check();
     if (choice === 0) return waitVoice(prep, check);
-    app.useDeviceVoice = true;
+    app.voiceFallback = true;
   } finally {
     voice.onStatus = null;
   }
@@ -473,11 +514,12 @@ async function waitVoice(prep, check) {
 
 // Generates the first sentences from the reading position before the text is shown.
 async function prepareAudio(pos) {
+  if (player.engine?.kind !== 'neural') return;
   const units = unitsFor(pos.bi);
   const texts = [];
   if (Array.isArray(units) && units[pos.ui]) texts.push(units[pos.ui].text);
   texts.push(...adapter.peek(pos.bi, pos.ui, 2));
-  const reqs = texts.map((t) => neuralEngine.request(t, S.neuralVoice));
+  const reqs = texts.map((t) => player.engine.request(t, player.voice));
   await Promise.all(reqs.slice(0, 2)).catch(() => {});
 }
 
@@ -1502,69 +1544,81 @@ function setupMediaSession() {
 
 // ------------------------------------------------------------------ settings sheet
 function renderVoices() {
-  const reason = deviceVoiceReason();
-  if (reason && reason !== 'unavailable' && S.notices.voice !== reason) { S.notices.voice = reason; saveSettings(); } // seen here
-  $('#voiceInfo').innerHTML = reason
-    ? `${esc(VOICE_REASONS[reason](S.voiceChecks.gpu))} <button class="btn" id="voiceRecheck">${reason === 'unavailable' ? 'Try again' : 'Check again'}</button>`
+  const plan = voicePlan(), why = plan.why;
+  if (why && why !== 'unavailable' && S.notices.voice !== why + ':' + plan.kind) { S.notices.voice = why + ':' + plan.kind; saveSettings(); } // seen here
+  $('#voiceInfo').innerHTML = why
+    ? `${esc(VOICE_REASONS[why]())} <button class="btn" id="voiceRecheck">${why === 'unavailable' ? 'Try again' : 'Check again'}</button>`
     : '';
   const opt = (on, attr, name, desc) => `<div class="vopt${on ? ' on' : ''}" ${attr} role="radio" aria-checked="${on}">
       <span class="nm">${esc(name)}</span><span class="ds">${esc(desc)}</span><button class="btn" data-sample="1">▶ Listen</button></div>`;
-  if (!app.useDeviceVoice) {
-    $('#voicePick').innerHTML = KOKORO_VOICES.map(([id, name, desc]) => opt(S.neuralVoice === id, `data-v="${id}"`, name, desc)).join('');
-    return;
+  const group = (name, desc) => `<div class="vgroup">${esc(name)} <span>${esc(desc)}</span></div>`;
+  let h = '';
+  const kb = kokoroBlocked();
+  if (!kb) {
+    h += group('Kokoro', 'most natural · made on the graphics chip');
+    h += KOKORO_VOICES.map(([id, name, desc]) => opt(plan.kind === 'kokoro' && plan.voice === id, `data-e="kokoro" data-v="${id}"`, name, desc)).join('');
+  } else if (!why) { // otherwise the reason is already said above
+    h += group('Kokoro', 'not available on this device');
+    h += `<p class="hint">${kb === 'nogpu' ? 'This browser gives no access to the graphics chip (WebGPU), which they need.' : esc(`They come out distorted on this device’s graphics chip${gpuName()}.`)} <button class="btn" data-recheck="1">Check again</button></p>`;
   }
+  h += group('Piper', 'lighter · made on the processor, works on any device');
+  h += PIPER_VOICES.map(([id, name, desc]) => opt(plan.kind === 'piper' && plan.voice === id, `data-e="piper" data-v="${id}"`, name,
+    desc + (app.piperStored.has(id) ? '' : ' · 63 MB download') + (piperBlocked(id) ? ' · did not sound right here' : ''))).join('');
   // The device's own voices: English ones when there are any.
   const all = sysEngine.voices(), en = all.filter((v) => /^en/i.test(v.lang));
   app.sysList = en.length ? en : all;
-  $('#voicePick').innerHTML = app.sysList.length
-    ? app.sysList.map((v, i) => opt(S.sysVoice === v.voiceURI, `data-i="${i}"`, v.name, v.lang + (v.localService ? '' : ' · needs internet'))).join('')
-    : '<p class="hint">No voices found on this device. On Android: Settings → Accessibility → Text-to-speech output.</p>';
+  h += `<details class="vdev"${plan.kind === 'device' ? ' open' : ''}><summary>This device’s own voices</summary>` + (app.sysList.length
+    ? app.sysList.map((v, i) => opt(plan.kind === 'device' && S.sysVoice === v.voiceURI, `data-e="device" data-i="${i}"`, v.name, v.lang + (v.localService ? '' : ' · needs internet'))).join('')
+    : '<p class="hint">No voices found on this device. On Android: Settings → Accessibility → Text-to-speech output.</p>') + '</details>';
+  $('#voicePick').innerHTML = h;
+}
+// Which Piper voices are already on the device (shown without "63 MB download").
+async function refreshPiperStored() {
+  const names = [...await storedNames()];
+  const set = new Set(PIPER_VOICES.map(([id]) => id).filter((id) => names.some((n) => n.endsWith(`_${id}.onnx.ok`))));
+  if ([...set].join() !== [...app.piperStored].join()) { app.piperStored = set; renderVoices(); }
 }
 $('#voiceInfo').onclick = (e) => { if (e.target.id === 'voiceRecheck') recheckVoice(); };
 $('#voicePick').onclick = (e) => {
-  const opt = e.target.closest('.vopt');
-  if (!opt) return;
-  if (opt.dataset.i != null) { // a device voice
-    const sv = app.sysList?.[+opt.dataset.i];
-    if (!sv) return;
-    if (e.target.closest('[data-sample]')) playSysSample(sv);
-    if (S.sysVoice !== sv.voiceURI) {
-      S.sysVoice = sv.voiceURI; saveSettings(); renderVoices();
-      if (player.engine === sysEngine) player.setVoice(sv.voiceURI);
-    }
-    return;
-  }
-  const v = opt.dataset.v;
-  // The sample goes first: voice generation is one queue, and the sample should not wait behind the book.
-  if (e.target.closest('[data-sample]')) playSample(v);
-  if (S.neuralVoice !== v) {
-    S.neuralVoice = v; saveSettings(); renderVoices();
-    if (player.engine === neuralEngine) {
-      player.setVoice(v);
-      if (!player.playing && app.model) prepareAudio({ bi: player.bi, ui: player.ui }); // ready when play is pressed
-    }
-  }
+  if (e.target.closest('[data-recheck]')) { recheckVoice(); return; }
+  const o = e.target.closest('.vopt');
+  if (!o) return;
+  const kind = o.dataset.e, listen = !!e.target.closest('[data-sample]');
+  const v = kind === 'device' ? app.sysList?.[+o.dataset.i]?.voiceURI : o.dataset.v;
+  if (!v) return;
+  if (listen) { playSample(kind, v); return; } // Listen only plays; choosing is a tap on the row
+  if (voicePlan().kind === kind && (kind === 'device' ? S.sysVoice : voicePlan().voice) === v && S.voiceFamily === kind) return;
+  selectVoice(kind, v);
 };
-function playSample(v) {
-  if (!neuralEngine.ready) { toast('The voice is still loading: ' + voice.text); return; }
+let sampleAudio = null;
+// Plays a short sample of a voice without choosing it.
+async function playSample(kind, v) {
   player.pause();
   player.paused = false; // the sample replaces the paused sentence: play starts that sentence again
-  const name = KOKORO_VOICES.find(([id]) => id === v)?.[1] || '';
-  $('#voiceStatus').textContent = `Preparing ${name}…`;
-  neuralEngine.speak(`Hello, I'm ${name}. I will read your papers aloud, at whatever speed you like.`, {
-    voice: v, rate: S.rate, onEnd: () => {}, onError: (m) => toast(m),
-    onStart: () => setVoiceStatus(voice.text, voice.frac),
-  });
-}
-function playSysSample(v) {
-  player.pause();
-  sysEngine.speak('Hello. I will read your papers aloud, at whatever speed you like.', {
-    voiceURI: v.voiceURI, rate: S.rate, onEnd: () => {}, onError: (m) => toast('Voice error: ' + m),
-  });
+  sampleAudio?.pause();
+  kokoro.stop(); piper.stop(); sysEngine.stop();
+  if (kind === 'device') {
+    sysEngine.speak('Hello. I will read your papers aloud, at whatever speed you like.', {
+      voiceURI: v, rate: S.rate, onEnd: () => {}, onError: (m) => toast('Voice error: ' + m),
+    });
+  } else if (kind === 'piper') {
+    // A recording from the Piper project, so the voice can be heard before its 63 MB are downloaded.
+    sampleAudio = new Audio(piperSample(v));
+    sampleAudio.play().catch(() => toast('Listening to a sample needs an internet connection.'));
+  } else {
+    const name = KOKORO_VOICES.find(([id]) => id === v)?.[1] || '';
+    $('#voiceStatus').textContent = `Preparing ${name}…`;
+    try { await loadEngine('kokoro', v); } catch (err) { toast('The voice could not be loaded: ' + err.message); renderVoices(); return; }
+    kokoro.speak(`Hello, I'm ${name}. I will read your papers aloud, at whatever speed you like.`, {
+      voice: v, rate: S.rate, onEnd: () => {}, onError: (m) => toast(m),
+      onStart: () => setVoiceStatus(voice.text, voice.frac),
+    });
+  }
 }
 
 function renderSettings() {
   renderVoices();
+  refreshPiperStored();
   setVoiceStatus(voice.text, voice.frac);
   $('#rateRange').value = S.rate; $('#rateLabel').textContent = S.rate.toFixed(2) + '×';
   for (const k of ['skipNotes', 'skipMarkers', 'skipCites', 'skipBack', 'skipCaptions']) $('#' + k).checked = S[k];

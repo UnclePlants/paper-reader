@@ -64,6 +64,16 @@ export const KOKORO_VOICES = [
   ['af_heart', 'Heart', 'American, female'],
 ];
 export const DEFAULT_VOICE = 'bm_george';
+// Piper voices (rhasspy/piper-voices, medium quality, 63 MB each): [id, name, description]
+export const PIPER_VOICES = [
+  ['en_GB-alan-medium', 'Alan', 'British, male'],
+  ['en_GB-northern_english_male-medium', 'Northern', 'British (northern English), male'],
+  ['en_GB-cori-medium', 'Cori', 'British, female'],
+  ['en_US-lessac-medium', 'Lessac', 'American, female'],
+];
+export const DEFAULT_PIPER = 'en_GB-alan-medium';
+// Recorded samples on the Piper project's site, to hear a voice before downloading it.
+export const piperSample = (id) => { const [region, name, quality] = id.split('-'); return `https://rhasspy.github.io/piper-samples/samples/${region.split('_')[0]}/${region}/${name}/${quality}/speaker_0.mp3`; };
 
 function wavBlob(pcm, sr) {
   const n = pcm.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
@@ -75,12 +85,16 @@ function wavBlob(pcm, sr) {
   return new Blob([buf], { type: 'audio/wav' });
 }
 
+// A voice model running in a worker: Kokoro (kokoro-worker.js) or Piper (piper-worker.js).
 export class NeuralEngine {
-  constructor() {
+  constructor(workerFile) {
     this.kind = 'neural';
+    this.workerFile = workerFile;
     this.worker = null;
     this.ready = false;
     this.loading = null;
+    this.pendingLoad = null;
+    this.loadedVoice = null;  // Piper loads one voice at a time; Kokoro has all its voices at once ('')
     this.cache = new Map();   // key -> Promise<{url, dur, ms}>
     this.order = [];
     this.pendingGen = new Map();
@@ -92,38 +106,52 @@ export class NeuralEngine {
     this.rtf = null;          // generation time / audio time (below 1 = faster than real time)
   }
 
-  // Loads the model on the graphics chip. With check, the worker first verifies its output (see voicecheck.js).
-  load(onProgress, { check = false } = {}) {
-    if (this.ready) return Promise.resolve(this.info);
-    if (this.loading) return this.loading;
-    this.loading = new Promise((resolve, reject) => {
-      this.worker = new Worker(new URL('./kokoro-worker.js', import.meta.url), { type: 'module' });
-      const files = new Map();
-      this.worker.onmessage = (e) => {
-        const m = e.data;
-        if (m.type === 'progress') {
-          files.set(m.file, [m.loaded, m.total, m.cached]);
-          let l = 0, t = 0, cached = true;
-          for (const [a, b, c] of files.values()) { l += a; t += b; cached &&= c; }
-          onProgress?.(l, t, null, cached); // cached: read from the device, not downloaded
-        } else if (m.type === 'note') onProgress?.(null, null, m.text);
-        else if (m.type === 'ready') { this.ready = true; this.device = m.device; this.info = m; resolve(m); }
-        else if (m.type === 'error') { this.loading = null; this.worker.terminate(); this.worker = null; reject(Object.assign(new Error(m.error), { code: m.code, gpu: m.gpu })); }
-        else if (m.type === 'audio' || m.type === 'genError') {
-          const p = this.pendingGen.get(m.id);
-          this.pendingGen.delete(m.id);
-          if (!p) return;
-          if (m.type === 'genError') p.reject(new Error(m.error));
-          else {
-            const dur = m.pcm.length / m.sr;
-            const r = (m.ms / 1000) / Math.max(0.3, dur);
-            this.rtf = this.rtf == null ? r : this.rtf * 0.7 + r * 0.3;
-            p.resolve({ url: URL.createObjectURL(wavBlob(m.pcm, m.sr)), dur, ms: m.ms });
-          }
-        }
-      };
-      this.worker.postMessage({ type: 'load', check });
-    });
+  _onMessage(m) {
+    const L = this.pendingLoad;
+    if (m.type === 'progress') {
+      if (!L) return;
+      L.files.set(m.file, [m.loaded, m.total, m.cached]);
+      let l = 0, t = 0, cached = true;
+      for (const [a, b, c] of L.files.values()) { l += a; t += b; cached &&= c; }
+      L.onProgress?.(l, t, null, cached); // cached: read from the device, not downloaded
+    } else if (m.type === 'note') L?.onProgress?.(null, null, m.text);
+    else if (m.type === 'ready') {
+      this.pendingLoad = null; this.loading = null;
+      this.ready = true; this.device = m.device; this.info = m; this.loadedVoice = L?.voice ?? '';
+      L?.resolve(m);
+    } else if (m.type === 'error') {
+      this.pendingLoad = null;
+      this.unload();
+      L?.reject(Object.assign(new Error(m.error), { code: m.code, gpu: m.gpu }));
+    } else if (m.type === 'audio' || m.type === 'genError') {
+      const p = this.pendingGen.get(m.id);
+      this.pendingGen.delete(m.id);
+      if (!p) return;
+      if (m.type === 'genError') p.reject(new Error(m.error));
+      else {
+        const dur = m.pcm.length / m.sr;
+        const r = (m.ms / 1000) / Math.max(0.3, dur);
+        this.rtf = this.rtf == null ? r : this.rtf * 0.7 + r * 0.3;
+        p.resolve({ url: URL.createObjectURL(wavBlob(m.pcm, m.sr)), dur, ms: m.ms });
+      }
+    }
+  }
+
+  // Loads the model (and, for Piper, the given voice; another voice replaces it in the same worker).
+  // With check, the worker first verifies its output (see voicecheck.js).
+  load(onProgress, { check = false, voice = '' } = {}) {
+    if (this.ready && this.loadedVoice === voice) return Promise.resolve(this.info);
+    if (this.loading) {
+      if (this.pendingLoad?.voice === voice) return this.loading;
+      return this.loading.catch(() => {}).then(() => this.load(onProgress, { check, voice }));
+    }
+    if (!this.worker) {
+      this.worker = new Worker(new URL(this.workerFile, import.meta.url), { type: 'module' });
+      this.worker.onmessage = (e) => this._onMessage(e.data);
+    }
+    this.ready = false;
+    this.loading = new Promise((resolve, reject) => { this.pendingLoad = { resolve, reject, onProgress, voice, files: new Map() }; });
+    this.worker.postMessage({ type: 'load', check, voice });
     return this.loading;
   }
 
@@ -134,6 +162,8 @@ export class NeuralEngine {
     this.worker = null;
     this.ready = false;
     this.loading = null;
+    this.loadedVoice = null;
+    if (this.pendingLoad) { this.pendingLoad.reject(new Error('voice unloaded')); this.pendingLoad = null; }
     for (const p of this.pendingGen.values()) p.reject(new Error('voice unloaded'));
     this.pendingGen.clear();
     for (const op of this.cache.values()) op.then((v) => URL.revokeObjectURL(v.url)).catch(() => {});
@@ -145,7 +175,9 @@ export class NeuralEngine {
   request(text, voice) {
     const key = voice + '|' + text;
     if (this.cache.has(key)) return this.cache.get(key);
-    const p = (this.chain = this.chain.then(() => new Promise((resolve, reject) => {
+    // Generation waits for a voice being loaded (e.g. after switching Piper voices).
+    const p = (this.chain = this.chain.then(() => this.loading?.catch(() => {})).then(() => new Promise((resolve, reject) => {
+      if (!this.worker) { reject(new Error('the voice is not loaded')); return; }
       const id = this.nextId++;
       this.pendingGen.set(id, { resolve, reject });
       this.worker.postMessage({ type: 'gen', id, text, voice });
@@ -219,14 +251,18 @@ export class Player {
     this.cps = 14;           // spoken characters per second at 1x (calibrated as we go)
   }
   setEngine(engine, voice) {
+    if (engine === this.engine) { if (voice !== this.voice) this.setVoice(voice); return; }
     const was = this.playing;
     if (was) this.pause();
+    this.engine?.stop();
     this.engine = engine; this.voice = voice;
+    this.paused = false; // a paused sentence of the previous engine is not resumed: it starts again
     if (was) this.play();
   }
   setVoice(voice) {
     this.voice = voice;
     if (this.playing) { this._halt(); this.resumeTok = this.tok >= 0 ? this.tok : null; this._speak(this.resumeTok); }
+    else this.paused = false; // play starts the sentence again in the new voice
   }
 
   play() {

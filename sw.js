@@ -1,9 +1,9 @@
 // Offline support and the Android share target ("Share → Paper Reader" on a PDF).
-const VERSION = 'pr-v3';
+const VERSION = 'pr-v4';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
-  'js/app.js', 'js/store.js', 'js/pdf.js', 'js/extract.js', 'js/layout.js', 'js/speechtext.js', 'js/speech.js', 'js/cite.js', 'js/ocr.js', 'js/kokoro-worker.js', 'js/voicecheck.js', 'js/modelstore.js',
-  'vendor/pdfjs/pdf.min.mjs', 'vendor/pdfjs/pdf.worker.min.mjs', 'vendor/kokoro/kokoro.web.js',
+  'js/app.js', 'js/store.js', 'js/pdf.js', 'js/extract.js', 'js/layout.js', 'js/speechtext.js', 'js/speech.js', 'js/cite.js', 'js/ocr.js', 'js/kokoro-worker.js', 'js/voicecheck.js', 'js/modelstore.js', 'js/piper-worker.js',
+  'vendor/pdfjs/pdf.min.mjs', 'vendor/pdfjs/pdf.worker.min.mjs', 'vendor/kokoro/kokoro.web.js', 'vendor/piper/ort.wasm.min.mjs', 'vendor/piper/ort-wasm-simd-threaded.mjs', 'vendor/piper/piper_phonemize.js',
   'icons/icon-192.png', 'icons/icon-512.png',
 ];
 const RUNTIME = 'pr-runtime';
