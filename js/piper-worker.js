@@ -14,7 +14,38 @@ const VOICES = 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/';
 const voicePath = (id) => { const [region, name, quality] = id.split('-'); return `${region.split('_')[0]}/${region}/${name}/${quality}/${id}`; };
 
 const GAP = 0.15; // seconds of silence between the sentences of one request
-let session = null, cfg = null;
+let session = null, cfg = null, voiceId = '';
+
+// ---- tone: Alan's recordings are harsh between 4 and 9 kHz (about 12 dB above the other voices there), heard as
+// a rasp or buzz under the voice; a treble cut brings it to their level. Every voice also loses the hiss above
+// 8.5 kHz, and each sentence fades in and out over 4 ms so it starts and stops without a click.
+const TONE = { 'en_GB-alan-medium': { shelfHz: 3700, shelfDb: -11 } };
+function shelfCoefs(f0, db, sr) { // high shelf (Audio EQ Cookbook, slope 1)
+  const A = 10 ** (db / 40), w = 2 * Math.PI * f0 / sr, c = Math.cos(w), r = 2 * Math.sqrt(A) * (Math.sin(w) / 2) * Math.SQRT2;
+  const a0 = (A + 1) - (A - 1) * c + r;
+  return [A * ((A + 1) + (A - 1) * c + r) / a0, -2 * A * ((A - 1) + (A + 1) * c) / a0, A * ((A + 1) + (A - 1) * c - r) / a0,
+    2 * ((A - 1) - (A + 1) * c) / a0, ((A + 1) - (A - 1) * c - r) / a0];
+}
+function lowpassCoefs(fc, sr) { // Butterworth, 12 dB per octave
+  const w = 2 * Math.PI * fc / sr, c = Math.cos(w), a = Math.sin(w) / (2 * Math.SQRT1_2), a0 = 1 + a;
+  return [(1 - c) / 2 / a0, (1 - c) / a0, (1 - c) / 2 / a0, -2 * c / a0, (1 - a) / a0];
+}
+function biquad(x, [b0, b1, b2, a1, a2]) {
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const v = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = x[i]; y2 = y1; y1 = v; x[i] = v;
+  }
+}
+function fadeEdges(x, sr) {
+  const n = Math.min(Math.round(sr * 0.004), x.length >> 1);
+  for (let i = 0; i < n; i++) { const g = i / n; x[i] *= g; x[x.length - 1 - i] *= g; }
+}
+function tone(pcm, sr) {
+  const t = TONE[voiceId];
+  if (t) biquad(pcm, shelfCoefs(t.shelfHz, t.shelfDb, sr));
+  biquad(pcm, lowpassCoefs(8500, sr));
+}
 let phData = null, phWasm = null, ph = null, phUses = 0, lines = [];
 
 const progress = (file) => (loaded, total, cached) => self.postMessage({ type: 'progress', file, loaded, total, cached });
@@ -58,7 +89,9 @@ async function synth(text, deterministic = false) {
     const feeds = { input, input_lengths: lengths, scales };
     if (session.inputNames.includes('sid')) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
     const out = await session.run(feeds);
-    parts.push(out[session.outputNames[0]].data);
+    const part = out[session.outputNames[0]].data;
+    if (!deterministic) fadeEdges(part, sr); // the self-check compares the voice's own output
+    parts.push(part);
   }
   if (!parts.length) return { pcm: new Float32Array(Math.round(sr * 0.2)), sr };
   const gap = Math.round(GAP * sr);
@@ -89,6 +122,7 @@ async function handle(m) {
       if (data) phData = data;
       if (phw) phWasm = await WebAssembly.compile(phw);
       cfg = JSON.parse(new TextDecoder().decode(json));
+      voiceId = m.voice;
       session = await ort.InferenceSession.create(new Uint8Array(model), { executionProviders: ['wasm'] });
       let check = null;
       if (m.check && PIPER_REFS[m.voice]) {
@@ -104,6 +138,7 @@ async function handle(m) {
     try {
       const t0 = performance.now();
       const { pcm, sr } = await synth(m.text);
+      tone(pcm, sr);
       self.postMessage({ type: 'audio', id: m.id, pcm, sr, ms: performance.now() - t0 }, [pcm.buffer]);
     } catch (err) {
       self.postMessage({ type: 'genError', id: m.id, error: String(err?.message || err) });

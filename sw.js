@@ -1,5 +1,5 @@
 // Offline support and the Android share target ("Share → Paper Reader" on a PDF).
-const VERSION = 'pr-v5';
+const VERSION = 'pr-v6';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/store.js', 'js/pdf.js', 'js/extract.js', 'js/layout.js', 'js/speechtext.js', 'js/speech.js', 'js/cite.js', 'js/ocr.js', 'js/kokoro-worker.js', 'js/voicecheck.js', 'js/modelstore.js', 'js/piper-worker.js',

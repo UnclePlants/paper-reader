@@ -15,7 +15,8 @@ export const SECTION_RES = {
   index: /^((general |subject |name )?index( of [a-z ,]+)?|index nominum|index locorum)\.?$/i,
 };
 const STAMP_RE = /(this content downloaded|downloaded (from|by|on)|all use subject to|jstor\.org\/terms|for personal use only|not for (re)?distribution|terms (and|&) conditions|accessed (on )?\d|ip address|provided by .* library|©\s*\d{4}|copyright\s*©|creative commons|licensed under|https?:\/\/(www\.)?(jstor|muse\.jhu|doi|tandfonline|sciencedirect|springer|wiley|cambridge\.org|academic\.oup))/i;
-const PAGENUM_RE = /^[[(]?(page\s*|p\.\s*)?([0-9]{1,4}|[ivxlcdm]{1,7})[\])]?$/i;
+const PAGENUM_RE = /^[[(\-–—|•·.\s]*(?:page\s*|p\.\s*)?([0-9]{1,4}|[ivxlcdm]{1,7})[\])\-–—|•·.\s]*$/i; // "12", "— 12 —", "[xii]", "Page 12"
+const HEADNUM_RE = /^[\-–—|•·.\s]*(\d{1,4})[\s|•·.:\-–—]+\S|\S[\s|•·.:\-–—]+(\d{1,4})[\-–—|•·.\s]*$/; // "246 Dickinson's Misery", "Introduction · 3"
 const CAPTION_RE = /^(fig(ure)?|table|plate|illus(tration)?|map|chart|graph|ex(ample)?)\.?\s*[\dIVX]+[a-z]?[.:\s]/i;
 const KEEP_HYPHEN = /^(self|non|quasi|anti|neo|post|well|ill|half|cross|counter|semi|ex|all|mid|multi|pseudo|proto|socio|meta)$/i;
 
@@ -79,12 +80,21 @@ export function analyze(pages, { outline = [], pdfLabels = null, pageOffset = nu
       const text = lineText(L).trim();
       const zone = L.top < p.h * 0.13 || L.bot > p.h * 0.88;
       if (STAMP_RE.test(text) && (zone || L.size < body * 0.95)) { L.k = 'hf'; continue; }
-      if (zone && PAGENUM_RE.test(text)) { L.k = 'hf'; L.num = text.replace(/^[[(]?(page\s*|p\.\s*)?/i, '').replace(/[\])]$/, ''); continue; }
+      const pn = zone && text.match(PAGENUM_RE);
+      if (pn) { L.k = 'hf'; L.num = pn[1]; continue; }
       if (zone && text.length <= 4 && text.replace(/[^A-Za-z0-9]/g, '').length <= 2) { L.k = 'hf'; continue; } // "|", "I", "•"
       // Topmost short line, set apart from the text below: a running head (needed for scanned
       // books, where repetition is only known once many pages have been recognised).
-      if (L === byTop[0] && L.top < p.h * 0.09 && byTop.length >= 6 && text.length < 60 && L.size <= body * 1.1 &&
-          byTop[1].top - L.bot > 1.0 * body && !/[.,;:]$/.test(text)) { L.k = 'hf'; continue; }
+      // A page number at either end ("246 Dickinson's Misery") makes it certain enough with a smaller gap, which also
+      // gives the book's page number on scanned pages.
+      const hn = L === byTop[0] && text.length < 60 ? text.match(HEADNUM_RE) : null;
+      if (L === byTop[0] && byTop.length >= 6 && text.length < 60 && L.size <= body * 1.15 && !/[,;:]$/.test(text) &&
+          ((L.top < p.h * 0.09 && byTop[1].top - L.bot > 1.0 * body && !/\.$/.test(text)) ||
+           (hn && L.top < p.h * 0.13 && byTop[1].top - L.bot > 0.5 * body))) {
+        L.k = 'hf';
+        if (hn) L.num = hn[1] || hn[2];
+        continue;
+      }
       const key = normKey(text);
       if (zone && key.length >= 3 && (rep.get(key) || 0) >= minRep && L.size <= body * 1.1) {
         L.k = 'hf';
@@ -417,6 +427,10 @@ const CITE_PARTS = [
   new RegExp(`^${NAME}(?:\\s+${NAME})*,\\s+(?:[A-ZÀ-Þ][\\w'’\\-]*\\s*){1,5},\\s*${LOC}$`),
 ];
 const CITE_PREFIX = /^(?:see(?: also)?|cf\.|e\.g\.,?|compare|quoted in|qtd\.? in|as cited in|also)\s+/i;
+// Asides that interrupt the sentence without adding to it when heard: "(emphasis mine)", "(sic)", "(see chapter 3)".
+const EDITORIAL = /^(?:(?:emphasis|italics)(?: (?:mine|added|in (?:the )?original|original))?|(?:my|our|original|added) (?:emphasis|italics)|sic|my translation|translation (?:mine|modified|altered)|trans\. (?:mine|modified)|my trans\.)$/i;
+const XREF = new RegExp(`^(?:(?:see|cf\\.)(?:\\s+also)?\\s+)?(?:(?:above|below)(?:,?\\s+.{0,40})?|(?:the\\s+)?(?:introduction|conclusion|appendix(?:\\s+[A-Z\\d]+)?)|(?:fig(?:ure)?s?|plates?|tables?|ill(?:ustration)?s?|chapters?|chaps?|ch|notes?|nn?|sections?|sects?|secs?|§§?|parts?|pt|examples?|ex)\\.?\\s*${LOC})$`, 'i');
+const EDIT_TAIL = /,\s*((?:emphasis|italics)[^,;]*|(?:my|original) (?:emphasis|italics)|sic|my translation|translation (?:mine|modified|altered))$/i;
 const BARE_YEAR = /^(?:1[0-9]|20)\d\d$/;
 
 // Returns 'strong' (author/year/work + locator), 'weak' (bare page or line numbers) or false.
@@ -425,14 +439,17 @@ function isCitation(inner) {
   if (!s || s.length > 160) return false;
   if (BARE_YEAR.test(s)) return false;           // "(1514)" is a date, not a citation
   if (/^[ivx]{1,4}$/.test(s) || /^[a-h]$/.test(s)) return false; // list enumerators (i), (ii), (a)
-  const parts = s.split(/\s*;\s*/).map((p) => p.replace(CITE_PREFIX, ''));
+  const parts = s.split(/\s*;\s*/).map((p) => p.replace(EDIT_TAIL, '').replace(CITE_PREFIX, ''));
   if (parts.length === 1 && /^(?:1[0-9]|20)\d\d\s*[-–]\s*(?:(?:1[0-9]|20)?\d\d)$/.test(parts[0])) return false; // "(2002–2008)"
   let weak = true;
   for (const p of parts) {
     if (!p) return false;
+    if (EDITORIAL.test(p) || XREF.test(p)) { weak = false; continue; }
     const hit = CITE_PARTS.findIndex((re) => re.test(p));
     if (hit < 0) return false;
-    if (hit !== 1) weak = false;
+    // A bare locator is a page reference for sure when it says so ("p. 45"), spans pages ("45–47", "2:412")
+    // or is above 9; "(1)", "(2)" may number a list, so those are judged by their place in the sentence.
+    if (hit !== 1 || !/^\d$/.test(p)) weak = false;
   }
   return weak ? 'weak' : 'strong';
 }

@@ -12,8 +12,14 @@ screen, and keeps documents, reading positions and highlights on the device. No 
 - **Clean reading text.** Lines → paragraphs in reading order (two-column layouts too), hyphenation
   joined across lines and pages, paragraphs joined across page breaks.
 - **Never read aloud:** running heads, page numbers, download stamps, rotated margin text.
+- **Book page numbers**, not PDF ones, everywhere (position, highlights, bookmarks, citations): from the PDF’s
+  page labels, or read from the pages themselves, including scanned pages whose number sits in the running
+  head (“246 Dickinson’s Misery”, recognised even when the OCR misspells the title).
 - **Optional skips (Settings → Don’t read aloud):** footnotes, note numbers in the text, in-text citations
-  — `(Smith 2019, 45)`, `[12]`, `(WA 6.411.8)`, `(VI.ix.1)` — notes / bibliography / index sections, captions.
+  — `(Smith 2019, 45)`, `[12]`, `(WA 6.411.8)`, `(VI.ix.1)`, page references such as `(45)`, `(p. 112)`,
+  `(2:412)` wherever they stand, asides such as `(emphasis mine)`, `(sic)`, `(see chapter 3)`, `(fig. 2)` —
+  notes / bibliography / index sections, captions. A list numbered `(1) … (2) …` and dates such as `(1890)`
+  are still read.
   Skipped text stays visible, greyed out.
 - **Tracker.** Text view: the paragraph being read is enlarged, the sentence tinted, the current word
   marked, and the view follows. Page view: the original PDF with the sentence and word marked on it, plus
@@ -55,7 +61,10 @@ it with a reference recording (`js/voicecheck.js`). If it does not match, or the
 a **Piper** voice reads instead (Alan, Northern: British male; Cori: British female; Lessac: American
 female). Piper runs on the processor (`js/piper-worker.js`, about 0.3 s per second of speech on a 2014 PC)
 and downloads about 93 MB the first time (63 MB per extra voice); its ▶ Listen plays a recording from the
-Piper project, so a voice can be heard before it is downloaded. Piper checks itself the same way; if it
+Piper project, so a voice can be heard before it is downloaded. The app’s Piper output was checked against
+official Piper (`piper-tts` 1.9.2): identical to the sample. Alan’s recordings are harsh between 4 and 9 kHz
+(about 12 dB above the other voices, heard as a rasp or buzz), so his voice gets a treble cut; all Piper voices
+lose the hiss above 8.5 kHz and fade in and out over 4 ms (no clicks). Piper checks itself the same way; if it
 fails, the device’s own voice reads. The app says once why the voice changed, and Settings → Voice has a
 **Check again** button (useful after an Android or Chrome update). A failed Kokoro model is deleted.
 

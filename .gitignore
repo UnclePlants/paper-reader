@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .Rhistory
 .RData
+.voice-samples/
+*.pdf
+*.PDF
