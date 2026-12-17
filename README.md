@@ -11,7 +11,11 @@ screen, and keeps documents, reading positions and highlights on the device. No 
   only the first time.
 - **Clean reading text.** Lines → paragraphs in reading order (two-column layouts too), hyphenation
   joined across lines and pages, paragraphs joined across page breaks.
-- **Never read aloud:** running heads, page numbers, download stamps, rotated margin text.
+- **Never read aloud:** running heads, page numbers (also those of a table of contents, and a number alone on
+  a line), download stamps, rotated margin text.
+- **Scanned books:** OCR sometimes misjudges the size of a line; on scanned pages a line counts as a heading only
+  if it also looks like one (short, no sentence punctuation), so a note line no longer ends the Notes section
+  and the rest of the notes and the index are skipped as they should be.
 - **Book page numbers**, not PDF ones, everywhere (position, highlights, bookmarks, citations): from the PDF’s
   page labels, or read from the pages themselves, including scanned pages whose number sits in the running
   head (“246 Dickinson’s Misery”, recognised even when the OCR misspells the title).

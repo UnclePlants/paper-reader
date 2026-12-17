@@ -13,7 +13,7 @@ export function blockReadable(b, st) {
 }
 
 export function tokSkipped(t, st) {
-  if (t.u) return true;
+  if (t.u || t.pn) return true; // URLs, page numbers in a table of contents
   if (t.s && st.skipMarkers && MARKER_RE.test(t.t)) return true;
   if (t.c && st.skipCites) return true;
   return false;

@@ -6,7 +6,8 @@
 // Block: { key, k, sec, p0, p1, size, toks: [{ t, b: [[page, x0, top, x1, bot], ...], s?, j?, c?, u?, ve?, keep? }] }
 //   k   = 'p' paragraph | 'h' heading | 'q' smaller text (quotes, verse) | 'fn' footnote | 'cap' caption | 'ocr' page awaiting OCR
 //   sec = '' | 'notes' | 'refs' | 'index'
-//   tok.s = small/superscript (note marker), j = no space before, c = in-text citation, u = URL/DOI,
+//   tok.s = small/superscript (note marker), j = no space before, c = in-text citation, u = URL/DOI, pn = page number
+//   in a table of contents,
 //   ve = end of a verse line, keep = punctuation to keep when a skipped citation is dropped.
 
 export const SECTION_RES = {
@@ -16,6 +17,15 @@ export const SECTION_RES = {
 };
 const STAMP_RE = /(this content downloaded|downloaded (from|by|on)|all use subject to|jstor\.org\/terms|for personal use only|not for (re)?distribution|terms (and|&) conditions|accessed (on )?\d|ip address|provided by .* library|©\s*\d{4}|copyright\s*©|creative commons|licensed under|https?:\/\/(www\.)?(jstor|muse\.jhu|doi|tandfonline|sciencedirect|springer|wiley|cambridge\.org|academic\.oup))/i;
 const PAGENUM_RE = /^[[(\-–—|•·.\s]*(?:page\s*|p\.\s*)?([0-9]{1,4}|[ivxlcdm]{1,7})[\])\-–—|•·.\s]*$/i; // "12", "— 12 —", "[xii]", "Page 12"
+const ROMAN_RE = '(?:c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})|C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))'; // well-formed only: not "civil"
+// Alone on a line: up to 3 digits (4 are usually a year) or a lower-case roman numeral of 2+ letters (upper-case
+// ones head sections: "II").
+const LONE_NUM_RE = /^[[(\-–—|•·.\s]*(?:\d{1,3}|(?=[ivxlc]{2})c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))[\])\-–—|•·.\s]*$/;
+// Short, without the punctuation, years or page ranges of a running sentence or a note.
+const headingLike = (t) => t.split(/\s+/).length <= 8 && !/[,;:.]$/.test(t) && !/\(\d{4}\)|\d+\s*[-–]\s*\d+|\d{4}\)/.test(t) &&
+  (t.match(/,/g) || []).length <= 3;
+const balanced = (t) => (t.match(/\(/g) || []).length === (t.match(/\)/g) || []).length && (t.match(/\[/g) || []).length === (t.match(/]/g) || []).length;
+const TOC_NUM_RE = new RegExp(`^\\.*(?:\\d{1,4}|(?=.)${ROMAN_RE})$`);
 const HEADNUM_RE = /^[\-–—|•·.\s]*(\d{1,4})[\s|•·.:\-–—]+\S|\S[\s|•·.:\-–—]+(\d{1,4})[\-–—|•·.\s]*$/; // "246 Dickinson's Misery", "Introduction · 3"
 const CAPTION_RE = /^(fig(ure)?|table|plate|illus(tration)?|map|chart|graph|ex(ample)?)\.?\s*[\dIVX]+[a-z]?[.:\s]/i;
 const KEEP_HYPHEN = /^(self|non|quasi|anti|neo|post|well|ill|half|cross|counter|semi|ex|all|mid|multi|pseudo|proto|socio|meta)$/i;
@@ -69,7 +79,7 @@ export function analyze(pages, { outline = [], pdfLabels = null, pageOffset = nu
   for (const p of pages) {
     p.order = [];
     if (!p.lines?.length) continue;
-    p.lines.forEach((L, i) => { L.i = i; L.page = p.n; L.k = 'p'; delete L.num; delete L.sec; delete L.col; });
+    p.lines.forEach((L, i) => { L.i = i; L.page = p.n; L.k = 'p'; delete L.num; delete L.sec; delete L.col; delete L.lone; for (const w of L.w) delete w.pn; });
 
     const bodyLines = p.lines.filter((L) => Math.abs(L.size - body) <= 0.15 * body);
     const cx0 = pct(bodyLines.map((L) => L.x0), 0.1) ?? pct(p.lines.map((L) => L.x0), 0.1);
@@ -103,6 +113,28 @@ export function analyze(pages, { outline = [], pdfLabels = null, pageOffset = nu
         continue;
       }
       if (cx0 != null && (L.x1 < cx0 - 0.8 * body || L.x0 > cx1 + 0.8 * body) && text.length < 40) { L.k = 'margin'; continue; }
+      // A number alone on its line is a page number too (contents pages, a scan's stray numbers): never read.
+      // Single letters are left alone: they may be a drop capital or the word "I".
+      if (LONE_NUM_RE.test(text) && balanced(text)) { L.k = 'hf'; L.lone = !zone; continue; } // not "1999)": the end of a sentence
+    }
+    // A table of contents: many lines end with a page number; those numbers and their dot leaders are not read.
+    // A contents page: page numbers that rise down the page (an index has as many numbers, in no order), at
+    // the ends of its lines or on lines of their own. It never starts a section: its "Notes" or "Index" entry is
+    // not the notes or the index.
+    const byPos = (A, B) => A.top - B.top || A.x0 - B.x0;
+    const ends = p.lines.filter((L) => L.k === 'p' && L.w.length >= 2 && TOC_NUM_RE.test(L.w[L.w.length - 1].t)).sort(byPos);
+    const lone = p.lines.filter((L) => L.lone).sort(byPos);
+    const numOf = (t) => { t = t.replace(/[^\divxlc]/gi, ''); return /^\d+$/.test(t) ? +t : fromRoman(t); };
+    const rising = (xs) => xs.length >= 4 && xs.slice(1).filter((x, i) => x >= xs[i]).length >= 0.8 * (xs.length - 1);
+    const tocEnds = rising(ends.map((L) => numOf(L.w[L.w.length - 1].t)));
+    p.toc = tocEnds || rising(lone.map((L) => numOf(lineText(L))));
+    if (tocEnds && ends.length >= 0.3 * p.lines.filter((L) => L.k === 'p').length) {
+      for (const L of ends) {
+        for (let i = L.w.length - 1; i >= 1; i--) {
+          const w = L.w[i];
+          if (i === L.w.length - 1 || /^[.·…_\s]{2,}$/.test(w.t)) w.pn = 1; else break;
+        }
+      }
     }
 
     const live = p.lines.filter((L) => L.k === 'p');
@@ -147,12 +179,13 @@ export function analyze(pages, { outline = [], pdfLabels = null, pageOffset = nu
       const alone = !p.lines.some((o) => o !== L && Math.abs(o.base - L.base) < 0.3 * L.size);
       const gapAbove = prev ? L.top - prev.bot : 99;
       for (const [sec, re] of Object.entries(SECTION_RES)) {
-        if (re.test(text) && alone && (gapAbove > 0.8 * L.size || i === 0) &&
+        if (re.test(text) && alone && !p.toc && (gapAbove > 0.8 * L.size || i === 0) &&
             (L.size >= body * 1.05 || L.f !== bodyFont || L.x1 - L.x0 < 0.5 * ((p.cols[L.col]?.[1] ?? L.x1) - (p.cols[L.col]?.[0] ?? L.x0)))) { L.sec = sec; L.k = 'h'; }
       }
       if (L.k === 'h') return;
       const ocr = p.src === 'ocr'; // OCR size estimates are noisy: wider margins
-      if (L.size >= body * (ocr ? 1.3 : 1.12)) { L.k = 'h'; return; }
+      // OCR sometimes overestimates the size of an ordinary line: there, size alone does not make a heading.
+      if (L.size >= body * (ocr ? 1.3 : 1.12) && (!ocr || headingLike(text))) { L.k = 'h'; return; }
       if (CAPTION_RE.test(text) && L.size < body * 0.98) { L.k = 'cap'; return; }
       if (prev && prev.k === 'cap' && Math.abs(L.size - prev.size) < 0.3 && L.top - prev.bot < 0.6 * L.size) { L.k = 'cap'; return; }
       if (L.size < body * (ocr ? 0.85 : 0.93)) { L.k = 'q'; return; }
@@ -249,9 +282,11 @@ export function analyze(pages, { outline = [], pdfLabels = null, pageOffset = nu
       }
       const text = lineText(L).trim();
       if (L.k === 'h') {
-        const isSec = L.sec || Object.entries(SECTION_RES).find(([, re]) => re.test(text))?.[0];
+        const isSec = L.sec || (!p.toc && Object.entries(SECTION_RES).find(([, re]) => re.test(text))?.[0]);
         if (isSec && !hasOutlineSecs) { headSec = isSec; headSecSize = L.size; }
-        else if (!isSec && headSec && L.size >= headSecSize * 0.98 && L.size >= body * 1.12) { headSec = ''; }
+        // Notes, bibliography and index end at the next real heading (a new chapter), not at a line of a note
+        // that merely looks large.
+        else if (!isSec && headSec && L.size >= headSecSize * 0.98 && L.size >= body * 1.12 && headingLike(text)) { headSec = ''; }
       }
       const sec = hasOutlineSecs ? (pageSec[p.n] || '') : headSec;
       if (startsNew(last, L, colBox, leading, cur) || !cur || cur.k !== L.k || cur.sec !== sec) {
@@ -346,6 +381,7 @@ function appendLine(b, L, [cx0, cx1]) {
     }
     const tok = { t, b: [box] };
     if (w.s) tok.s = 1;
+    if (w.pn) tok.pn = 1;
     if (w.j && i > 0) tok.j = 1;
     toks.push(tok);
   });
